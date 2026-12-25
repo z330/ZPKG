@@ -43,14 +43,15 @@ Give the PC a fixed address in your router, so it does not change.
 
 - **Download and install** downloads a package, installs it, and deletes the PKG once the install is confirmed. Both steps can be turned off in Settings.
 - On the games screen, the **touch pad** looks for new packages without losing your place, and **Square** searches by name.
-- Downloads run while ZPKG is open. They can be paused, and resumed after a restart.
+- **Download in background** hands the package to the PS4, which downloads and installs it by itself, even with ZPKG closed. No PKG is kept. To make it the default, set **Settings > Download with** to the console. The PC server must stay on until it finishes.
+- Other downloads run while ZPKG is open. They can be paused, and resumed after a restart.
 - Settings are kept in `/data/ZPKG`, and downloads in `/data/pkg`. The log is `/data/ZPKG/zpkg.log`.
 - It installs beside FPKGi+ and does not touch its settings.
 
 Changes from FPKGi+:
 
 - Faster: one shared background, redraws only what changed, and checks installed titles on a separate thread.
-- Removed: trailers, screenshots, store lookups, the background downloader, the PlayStation Network update blocker, Archive.org sign-in and the built-in homebrew list.
+- Removed: trailers, screenshots, store lookups, its separate background downloader service, the PlayStation Network update blocker, Archive.org sign-in and the built-in homebrew list.
 
 Without the update blocker, turn off **Application Update Files** in PS4 **Settings > System > Automatic Downloads**. An official update stops a fake package from starting.
 

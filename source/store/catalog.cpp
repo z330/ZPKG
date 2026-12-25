@@ -341,7 +341,6 @@ void Catalog::load_config() {
     const lib::Json& prefs = config_json_["PREFERENCES"];
     const lib::Json& dl = prefs["DOWNLOADS"];
     const lib::Json& app = prefs["APPLICATION"];
-    config_.direct_download = true;
     config_.install_after = dl["installAfter"].boolean(false);
     config_.cleanup_after_install = dl["cleanupAfterInstall"].boolean(false);
     const std::string path_value = lib::trim(dl["downloadPath"].str());
@@ -384,9 +383,10 @@ void Catalog::load_config() {
     config_.skip_game_update_checks = plus["skipGameUpdateChecks"].boolean(true);
     config_.block_sony_updates = plus["blockSonyUpdates"].boolean(true);
     config_.background_downloads = plus["backgroundDownloads"].boolean(true);
+    config_.direct_download = !plus["consoleDownloads"].boolean(false);
     config_.connections =
         (int)std::max<int64_t>(1, std::min<int64_t>(lib::kMaxConnectionsPerDownload, plus["connections"].integer(4)));
-    config_.theme = plus["theme"].str() == "arcade" ? "arcade" : "modern";
+    config_.theme = plus["theme"].str();  // ui/theme.h knows the names
     config_.homebrew_category = "All";
     for (const auto& group : homebrew_categories())
         if (group == plus["homebrewCategory"].str()) config_.homebrew_category = group;
@@ -442,6 +442,7 @@ void Catalog::save_config() {
     plus.set("skipGameUpdateChecks", config_.skip_game_update_checks);
     plus.set("blockSonyUpdates", config_.block_sony_updates);
     plus.set("backgroundDownloads", config_.background_downloads);
+    plus.set("consoleDownloads", !config_.direct_download);
     root.set("ZPKG", plus);
     config_json_ = root;
     const std::string path = lib::join_path(platform::data_root(), "config.json");

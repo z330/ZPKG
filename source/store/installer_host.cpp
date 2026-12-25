@@ -10,7 +10,11 @@
 #include "core/log.h"
 #include "core/text.h"
 #include "store/installer.h"
+#include "platform/platform.h"
+#include <stdlib.h>
+#include <string.h>
 #include <map>
+#include <mutex>
 
 namespace store {
 
@@ -74,13 +78,37 @@ struct TaskResult { InstallTaskState state; bool releasable; int percent; };
 std::map<int32_t, TaskResult> g_task_results;
 }
 void host_set_install_task_result(int32_t task, InstallTaskState state, bool releasable, int percent) { g_task_results[task] = {state, releasable, percent}; }
+// A download the console does itself, played over a few seconds.
+// FPKGI_HOST_URL: "refuse" or "fail" tries those paths.
+struct UrlTask { Item item; uint64_t from; bool installed; };
+static std::map<int32_t, UrlTask> g_url_tasks;
+static std::mutex g_url_mutex;
+static InstallResult mark_installed(const Item& item, const std::string& source);
+
 InstallTaskProgress query_install_task(int32_t task) {
+    if (task >= 10000) {
+        std::lock_guard<std::mutex> lock(g_url_mutex);
+        const auto t = g_url_tasks.find(task);
+        if (t == g_url_tasks.end()) return {InstallTaskState::Unknown, "No such task"};
+        const uint64_t ms = platform::now_ms() - t->second.from, size = t->second.item.size;
+        const char* mode = getenv("FPKGI_HOST_URL");
+        if (mode && !strcmp(mode, "fail") && ms > 2000) return {InstallTaskState::Failed, "Install failed (0x80990010)."};
+        if (ms < 6000) return {InstallTaskState::Pending, "Installing", (int)(ms / 60), size * ms / 6000, size};
+        if (!t->second.installed) {
+            t->second.installed = true;
+            // FPKGI_HOST_PKG: the package file the URL stands for.
+            const char* file = getenv("FPKGI_HOST_PKG");
+            mark_installed(t->second.item, file ? file : t->second.item.url);
+        }
+        return {InstallTaskState::Pending, "Finalizing installation...", 99, size, size};
+    }
     const auto found = g_task_results.find(task);
     const auto state = found == g_task_results.end() ? InstallTaskState::Complete : found->second.state;
     const int percent = state == InstallTaskState::Complete ? 100 : found->second.percent;
     return {state, "Simulated install result", percent, percent >= 0 ? (uint64_t)percent : 0, percent >= 0 ? 100u : 0u};
 }
 bool release_install_task(int32_t task, bool, std::string& problem) {
+    if (task >= 10000) { std::lock_guard<std::mutex> lock(g_url_mutex); g_url_tasks.erase(task); problem.clear(); return true; }
     const auto found = g_task_results.find(task);
     if (found != g_task_results.end() && !found->second.releasable) { problem = "Simulated task still in use"; return false; }
     g_task_results.erase(task); problem.clear(); return true;
@@ -88,7 +116,14 @@ bool release_install_task(int32_t task, bool, std::string& problem) {
 
 InstallResult install_from_url(const std::string& url, const Item& item) {
     if (const std::string self = self_install_problem(url, item); !self.empty()) return {false, self};
-    return mark_installed(item, url);
+    InstallResult r;
+    const char* mode = getenv("FPKGI_HOST_URL");
+    if (mode && !strcmp(mode, "refuse")) { r.message = "The console refused the package (host test)."; return r; }
+    std::lock_guard<std::mutex> lock(g_url_mutex);
+    r.task_id = 10000 + (int32_t)g_url_tasks.size();
+    g_url_tasks[r.task_id] = {item, platform::now_ms(), false};
+    r.ok = true;
+    return r;
 }
 
 InstallResult launch_title(const Item& item) {

@@ -349,7 +349,32 @@ static InstallResult bgft_register(const std::string& source, const Item& item) 
     }
 
     int32_t task = -1;
-    int32_t rc = g_register_ex(&ex, &task);
+    int32_t rc = -1;
+    if (remote && g_register_debug) {
+        // A URL goes through the call FPKGi uses, with its parameters: the
+        // service reads the content ID, type and size from the package.
+        bgft::StorageParameters web_ex{};
+        auto& web = web_ex.params;
+        web.entitlementType = 5;
+        web.id = "";
+        web.contentUrl = url.c_str();
+        web.contentExUrl = "";
+        web.contentName = item.name.c_str();
+        web.iconPath = item.cover_url.c_str();
+        web.skuId = "";
+        web.option = ORBIS_BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM;
+        web.playgoScenarioId = "0";
+        web.releaseDate = "";
+        web.packageType = "";
+        web.packageSubType = "";
+        rc = g_register_debug(&web_ex, &task);
+        if (rc == (int32_t)0x80F00633) {
+            result.message = "The console refused the download. In Debug Settings, change NP Environment to SP-INT, or download with ZPKG.";
+            return result;
+        }
+    } else {
+        rc = g_register_ex(&ex, &task);
+    }
     LOG("installer: register %s %s (%s): 0x%08x task %d", remote ? "URL" : "file", item.title_id.c_str(),
         header.package_type.c_str(), (unsigned)rc, task);
     if (rc == (int32_t)0x80990086) {

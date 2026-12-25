@@ -25,6 +25,7 @@
 #include "store/covers.h"
 #include "store/service.h"
 #include "store/downloads.h"
+#include "store/console_downloads.h"
 #include "store/installer.h"
 #include "store/metadata.h"
 #include "store/homebrew_updates.h"
@@ -85,7 +86,31 @@ bool installed_tab_list(Category c) {
 void forget_file_states();
 
 // Queues a download (the primary "Download" action), with a toast.
-void get_item_direct(const Item& item) {
+// The console downloads and installs it, with or without ZPKG open.
+void get_item_console(const Item& item) {
+    std::string problem;
+    app().toast(store::console_download(item, problem) ? "Handing " + item.name + " to the console\xE2\x80\xA6" : problem);
+}
+
+void stop_console_download(const std::string& url, const std::string& name) {
+    std::string problem;
+    app().toast(store::console_download_stop(url, problem) ? "Stopped " + name : problem);
+}
+
+std::string console_download_text(const store::ConsoleDownload& d) {
+    switch (d.state) {
+        case store::ConsoleState::Starting: return "Starting the console's download...";
+        case store::ConsoleState::Installing: return "Downloaded, the console is installing it";
+        case store::ConsoleState::Failed: return d.message;
+        default: break;
+    }
+    if (!d.done) return "Waiting for the console to download it";
+    return "Console downloading " + std::to_string((int)(d.progress() * 100)) + "%  \xC2\xB7  " + lib::format_bytes(d.done) +
+           " of " + lib::format_bytes(d.total);
+}
+
+// Downloads inside ZPKG, whatever the setting says.
+void get_item_here(const Item& item) {
     const auto queue = [item] {
         if (store::downloads().add(item)) app().toast("Downloading " + item.name);
         else app().toast("Could not queue " + item.name + ". Check its download destination.");
@@ -104,6 +129,18 @@ void get_item_direct(const Item& item) {
         return;
     }
     queue();
+}
+
+// The way chosen in Settings. A download ZPKG already began stays with it.
+void get_item_direct(const Item& item) {
+    if (const auto* d = store::console_download_of(item.url); d && d->state != store::ConsoleState::Failed) {
+        app().toast("The console is already downloading " + item.name + ".");
+        return;
+    }
+    if (!store::catalog()->config().direct_download && !store::downloads().contains(item.url) &&
+        store::Downloads::file_state(item) == store::Downloads::FileState::None)
+        get_item_console(item);
+    else get_item_here(item);
 }
 
 std::vector<Category> visible_categories() {
@@ -149,6 +186,11 @@ std::string item_install_path(const Item& item, const std::vector<store::Job>& j
 StatusInfo status_of(const Item& item, const std::vector<store::Job>& jobs) {
     StatusInfo s;
     if (store::app_removal_pending(item)) { s.status = Status::Removing; return s; }
+    if (const auto* d = store::console_download_of(item.url); d && d->state != store::ConsoleState::Failed) {
+        s.status = d->state == store::ConsoleState::Installing ? Status::Installing : Status::Downloading;
+        s.progress = d->progress();
+        return s;
+    }
     const std::string install_path = item_install_path(item, jobs);
     if (store::installation_uses_file(install_path)) {
         const auto attention = store::installation_progress(install_path).attention;
@@ -250,7 +292,7 @@ Color status_color(Status s) {
         case Status::Installed: return t.success;
         case Status::InstallIssue:
         case Status::Downloaded: return t.warning;
-        case Status::Partial: return gfx::rgb(0xE59A5C);
+        case Status::Partial: return t.warning;
         case Status::Paused: return t.muted;
         default: return t.accent;
     }
@@ -324,20 +366,23 @@ void open_install_recovery(const std::string& path, const std::string& name) {
 
 // ---- the store tab -----------------------------------------------------------------
 
-constexpr int kBoxW = 150;
-constexpr int kColPitch = 190;
-constexpr int kRowPitch = 262;
-constexpr int kCols = 6;
+constexpr int kBoxW = 198;
+constexpr int kColPitch = 218;
+constexpr int kRowPitch = 218;
+constexpr int kCols = 8;
 constexpr int kRows = 3;
 constexpr int kGridX = kMarginX;
-constexpr int kGridY = 222;
-constexpr int kPanelX = kMarginX + kCols * kColPitch + 24;  // 1260
+constexpr int kGridY = 352;
+constexpr int kGridW = kContentW;
+// The selected title, above the grid.
+constexpr Rect kHero{kMarginX - 4, 144, kContentW + 8, 186};
 
 class StoreScreen : public Screen {
 public:
     StoreScreen(int tab, Category category, bool installed = false)
         : tab_(tab), category_(category), installed_(installed) { rebuild(); }
 
+    bool fullscreen() const override { return !store::catalog()->loaded(); }
     int tab() const override { return tab_; }
     bool own_background() const override { return true; }
     bool animating() const override { return g_loading; }
@@ -408,7 +453,7 @@ public:
         if (drawn_index_ == nav_.index) return true;  // nothing moved
         parts.push_back(tile_area(drawn_index_));
         parts.push_back(tile_area(nav_.index));
-        parts.push_back({kPanelX, kGridY - 30, 1920 - kMarginX - kPanelX, kRows * kRowPitch + 10});
+        parts.push_back(kHero);
         return true;
     }
 
@@ -421,7 +466,11 @@ public:
         focused_url_ = order_.empty() ? "" : current().url;
         draw_background(c);
         if (!cat->loaded()) {
-            draw_loading(c, {0, kContentTop, c.width(), kFooterTop - kContentTop}, "Reading your content lists\xE2\x80\xA6");
+            // Opening: the launch picture carries on until the lists are ready.
+            draw_splash(c);
+            draw_spinner(c, 184, 742, 18);
+            gfx::draw_text(c, Face::Sans, kSmallPx, 224, 742 - gfx::font_metrics(Face::Sans, kSmallPx).line_height / 2,
+                           "Reading your lists\xE2\x80\xA6", t.muted);
             return;
         }
         if (cat->total() == 0) {
@@ -432,34 +481,32 @@ public:
             return;
         }
 
-        // Title row: category, count, search, sort.
-        const int y0 = 150;
-        int x = kGridX;
-        std::string heading = installed_ ? "Installed" : store::category_name(category_);
-        if (installed_ && g_installed_show != Category::Count) heading += std::string(" / ") + store::category_name(g_installed_show);
+        // Top right: how many, in what order, and what is being searched for.
+        std::string about = lib::format_count(order_.size()) + (order_.size() == 1 ? " title" : " titles");
+        if (installed_ && g_installed_show != Category::Count) about = std::string(store::category_name(g_installed_show)) + "  \xC2\xB7  " + about;
         if (!installed_ && category_ == Category::Homebrew && cat->config().homebrew_category != "All")
-            heading += " / " + cat->config().homebrew_category;
-        x += gfx::draw_text(c, Face::SansBold, 40, x, y0, heading, t.text) + 20;
-        const std::string count = lib::format_count(order_.size()) + (order_.size() == 1 ? " title" : " titles");
-        gfx::draw_text(c, Face::Sans, kSmallPx, x, y0 + 14, count, t.muted);
-        x += gfx::text_width(Face::Sans, kSmallPx, count) + 20;
-        if (!g_search.empty())
-            draw_chip(c, x, y0 + 8, "Search: " + gfx::ellipsize(Face::SansSemiBold, 22, g_search, 300), t.accent_text,
-                      t.accent);
-        const std::string sort = sort_label();
-        gfx::draw_text(c, Face::Sans, kSmallPx, kPanelX - 40 - gfx::text_width(Face::Sans, kSmallPx, sort), y0 + 14, sort,
-                       t.faint);
+            about = cat->config().homebrew_category + "  \xC2\xB7  " + about;
+        const int right = kGridX + kGridW;
+        const auto right_text = [&](const std::string& text, int y, Color color) {
+            gfx::draw_text(c, Face::Sans, kSmallPx, right - gfx::text_width(Face::Sans, kSmallPx, text), y, text, color);
+        };
+        right_text(about, 166, t.muted);
+        right_text(sort_label(), 202, t.faint);
+        if (!g_search.empty()) {
+            const std::string label = "Search: " + gfx::ellipsize(Face::SansSemiBold, 22, g_search, 260);
+            draw_chip(c, right - chip_width(label), 246, label, t.accent_text, t.accent);
+        }
 
         if (order_.empty()) {
             if (installed_ && g_search.empty()) {
-                draw_message(c, {kGridX, kGridY, kCols * kColPitch, kRows * kRowPitch}, "Nothing installed yet",
+                draw_message(c, {kGridX, kGridY, kGridW, kRows * kRowPitch - 80}, "Nothing installed yet",
                              g_installed_show == Category::Count
                                  ? "Games and apps from your content lists appear here once they are installed on the console."
                                  : std::string("No installed titles from ") + store::category_name(g_installed_show) +
                                        ". Change Show in Sort & filter.");
                 return;
             }
-            draw_message(c, {kGridX, kGridY, kCols * kColPitch, kRows * kRowPitch}, "Nothing matches",
+            draw_message(c, {kGridX, kGridY, kGridW, kRows * kRowPitch - 80}, "Nothing matches",
                          g_search.empty() ? "No titles here in the regions chosen in Options."
                                           : "No title's name or title ID starts with \"" + g_search + "\".");
             return;
@@ -468,25 +515,23 @@ public:
         const auto jobs = store::downloads().snapshot();
         if (arcade()) {
             draw_arcade_list(c, jobs);
-            draw_panel_for(c, current(), full_status(current(), jobs));
+            draw_hero(c, current(), full_status(current(), jobs));
             return;
         }
         const int first = nav_.top_row * kCols;
         const int last = std::min((int)order_.size(), first + kCols * kRows);
-        const int box_h = box_height(kBoxW);
         // Covers of the next rows start loading before they are reached.
         for (int i = last; i < std::min((int)order_.size(), last + kCols * 2); ++i) {
             const Item& it = at(i);
-            const int bw = kBoxW - 2 * (kBoxW * 3 / 100);
             if (!it.cover_url.empty())
-                gfx::image_get(store::cover_source(it), bw, box_h - bw * 135 / 1000, gfx::Fit::Cover);
+                gfx::image_get(store::cover_source(it), kBoxW, kBoxW, gfx::Fit::Cover);
         }
         Rect focus_rect;
         for (int i = first; i < last; ++i) {
             if (!c.visible(tile_area(i))) continue;
             const Item& it = at(i);
             const int col = (i - first) % kCols, row = (i - first) / kCols;
-            const Rect r{kGridX + col * kColPitch, kGridY + row * kRowPitch, kBoxW, box_h};
+            const Rect r{kGridX + col * kColPitch, kGridY + row * kRowPitch, kBoxW, kBoxW};
             const bool focused = i == nav_.index;
             if (focused) {
                 focus_rect = r;
@@ -496,14 +541,13 @@ public:
         }
         if (!focus_rect.empty()) {
             const Item& it = current();
-            const int grow = 10;
-            const Rect r{focus_rect.x - grow, focus_rect.y - grow * 5 / 4, focus_rect.w + 2 * grow,
-                         box_height(focus_rect.w + 2 * grow)};
+            const int grow = 6;
+            const Rect r{focus_rect.x - grow, focus_rect.y - grow, focus_rect.w + 2 * grow, focus_rect.h + 2 * grow};
             draw_tile(c, r, it, full_status(it, jobs), true);
         }
-        draw_scrollbar(c, {kPanelX - 22, kGridY, 6, kRows * kRowPitch - 40}, nav_.top_row,
+        draw_scrollbar(c, {kGridX + kGridW + 24, kGridY, 6, kRows * kRowPitch - 20}, nav_.top_row,
                        kRows, ((int)order_.size() + kCols - 1) / kCols);
-        draw_panel_for(c, current(), full_status(current(), jobs));
+        draw_hero(c, current(), full_status(current(), jobs));
     }
 
 private:
@@ -513,7 +557,7 @@ private:
     // Everything a tile may draw on: the case enlarged, its glow and its name.
     Rect tile_area(int i) const {
         const int at_col = i % kCols, at_row = i / kCols - nav_.top_row;
-        return {kGridX + at_col * kColPitch - 28, kGridY + at_row * kRowPitch - 32, kColPitch + 24, kRowPitch + 26};
+        return {kGridX + at_col * kColPitch - 18, kGridY + at_row * kRowPitch - 18, kBoxW + 36, kBoxW + 36};
     }
 
     std::string sort_label() const {
@@ -598,7 +642,7 @@ private:
         built_search_ = g_search;
     }
 
-    static constexpr int kListRows = 12;
+    static constexpr int kListRows = 10;
     static constexpr int kListPitch = 58;
     int cols() const { return arcade() ? 1 : kCols; }
     int rows() const { return arcade() ? kListRows : kRows; }
@@ -607,7 +651,7 @@ private:
     // the pixel font; the cursor is a solid bar with a blinking arrow.
     void draw_arcade_list(Canvas& c, const std::vector<store::Job>& jobs) {
         const Theme& t = theme();
-        const int x = kGridX, w = kPanelX - 40 - kGridX, y0 = kGridY - 12, h = kListRows * kListPitch + 28;
+        const int x = kGridX, w = kGridW, y0 = kGridY - 12, h = kListRows * kListPitch + 28;
         c.fill({x, y0, w, h}, gfx::rgb(0x000000));
         c.stroke_rounded({x, y0, w, h}, 0, 4, t.divider);
         c.stroke_rounded({x + 8, y0 + 8, w - 16, h - 16}, 0, 2, t.accent);
@@ -637,90 +681,52 @@ private:
             gfx::draw_text(c, Face::Pixel, 24, row.x + 144, ty,
                            gfx::ellipsize(Face::Pixel, 24, name, row.w - 144 - rw - 40), on ? t.accent_text : t.text);
         }
-        draw_scrollbar(c, {kPanelX - 22, y0, 6, h}, nav_.top_row, kListRows, (int)order_.size());
+        draw_scrollbar(c, {kGridX + kGridW + 24, y0, 6, h}, nav_.top_row, kListRows, (int)order_.size());
     }
 
     void draw_tile(Canvas& c, const Rect& r, const Item& it, const StatusInfo& s, bool focused) {
-        const Theme& t = theme();
-        if (focused) {
-            // A glow, then the ring, around the case.
-            c.fill_rounded({r.x - 14, r.y - 14, r.w + 28, r.h + 28}, 20, gfx::with_alpha(t.accent, 50));
-            c.stroke_rounded({r.x - 7, r.y - 7, r.w + 14, r.h + 14}, 12, 4, t.focus);
+        if (focused) c.stroke_rounded({r.x - 8, r.y - 8, r.w + 16, r.h + 16}, r.w / 16 + 8, 4, theme().focus);
+        draw_cover(c, r, store::cover_source(it), it.name, box_style(it));
+        draw_badge(c, r.right() - 24, r.y + 24, 14, s.status);
+        if (s.status == Status::Downloading || s.status == Status::Queued) {
+            const Rect bar{r.x + 14, r.bottom() - 22, r.w - 28, 8};
+            c.fill_rounded({bar.x - 4, bar.y - 4, bar.w + 8, bar.h + 8}, 8, gfx::with_alpha(gfx::rgb(0x000000), 170));
+            draw_progress(c, bar, s.progress);
         }
-        draw_game_box(c, r, store::cover_source(it), it.name, box_style(it), !focused);
-        draw_badge(c, r.right() - 14, r.y + 14 + r.w * 135 / 1000, 14, s.status);
-        if (s.status == Status::Downloading || s.status == Status::Queued)
-            draw_progress(c, {r.x + 10, r.bottom() - 18, r.w - 20, 8}, s.progress);
-        const int px = focused ? 24 : 22;
-        const Face face = focused ? Face::SansBold : Face::SansSemiBold;
-        const int ty = r.bottom() + (focused ? 14 : 12);
-        gfx::draw_text(c, face, px, r.x, ty, gfx::ellipsize(face, px, it.name, kColPitch - 14),
-                       focused ? t.text : t.muted);
     }
 
-    void draw_panel_for(Canvas& c, const Item& it, const StatusInfo& s) {
+    // The selected title: its name large, its facts, and where it stands.
+    void draw_hero(Canvas& c, const Item& it, const StatusInfo& s) {
         const Theme& t = theme();
-        const Rect panel{kPanelX, kGridY - 30, 1920 - kMarginX - kPanelX, kRows * kRowPitch + 10};
-        if (!c.visible(panel)) return;
-        c.fill_rounded(panel, 22, gfx::mix(t.bg, t.surface, 205));
-        const int bw = 230, bh = box_height(bw);
-        const Rect box{panel.x + (panel.w - bw) / 2, panel.y + 34, bw, bh};
-        draw_game_box(c, box, store::cover_source(it), it.name, box_style(it));
-        draw_badge(c, box.right() - 18, box.y + 18 + bw * 135 / 1000, 18, s.status);
-        int y = box.bottom() + 26;
-        const int tx = panel.x + 34, tw = panel.w - 68;
-        y += gfx::draw_wrapped(c, Face::SansBold, 32, tx, y, tw, it.name, t.text, 2) + 12;
-        int cx = tx;
+        if (!c.visible(kHero)) return;
+        const int x = kGridX, w = kGridW - 360;
+        const int px = 50;
+        gfx::draw_text(c, Face::SansBold, px, x, 146, gfx::ellipsize(Face::SansBold, px, it.name, w), t.text);
+        int cx = x;
         const Color chip_bg = gfx::with_alpha(t.text, 30);
-        cx += draw_chip(c, cx, y, it.region, t.text, chip_bg) + 10;
-        const std::string v = version_text(it);
-        if (!v.empty()) cx += draw_chip(c, cx, y, v, t.text, chip_bg) + 10;
-        cx += draw_chip(c, cx, y, size_text(it.size), t.text, chip_bg) + 10;
-        y += 50;
-        std::string line = it.title_id;
-        if (!it.min_fw.empty() && it.min_fw != "?.??") line += "  \xC2\xB7  FW " + it.min_fw + "+";
-        gfx::draw_text(c, Face::Sans, kSmallPx, tx, y, line, t.muted);
-        y += 36;
-        const std::string date = it.category == Category::Homebrew ? it.latest_release_date : it.release_date;
-        if (!date.empty()) {
-            gfx::draw_text(c, Face::Sans, kSmallPx, tx, y,
-                (it.category == Category::Homebrew ? "Latest release " : "Released ") + date, t.faint);
-            y += 36;
-        }
-        y += 8;
+        const auto chip = [&](const std::string& text) {
+            if (!text.empty()) cx += draw_chip(c, cx, 226, text, t.text, chip_bg) + 10;
+        };
+        chip(size_text(it.size));
+        chip(version_text(it));
+        chip(it.region);
+        if (!it.min_fw.empty() && it.min_fw != "?.??") chip("FW " + it.min_fw + "+");
+        gfx::draw_text(c, Face::Sans, kSmallPx, cx + 8, 229, it.title_id, t.faint);
+        int lx = x;
+        const int ly = 282;
         if (s.status != Status::None) {
             std::string label = status_label(s.status);
             if (s.status == Status::Downloading) label += " " + std::to_string((int)lround(s.progress * 100)) + "%";
-            c.fill_circle(tx + 8, y + 15, 7, status_color(s.status));
-            gfx::draw_text(c, Face::SansSemiBold, kSmallPx, tx + 26, y, label, status_color(s.status));
-            y += 40;
+            c.fill_circle(lx + 8, ly + 16, 7, status_color(s.status));
+            lx += 26 + gfx::draw_text(c, Face::SansSemiBold, kSmallPx, lx + 26, ly, label, status_color(s.status)) + 24;
+        } else {
+            lx += gfx::draw_text(c, Face::Sans, kSmallPx, lx, ly, "Not installed", t.faint) + 24;
         }
-        if (it.category == Category::Homebrew) {
-            const int lines = std::min(4, std::max(0, (panel.bottom() - 110 - y) / 30));
-            if (lines > 0 && !it.description.empty())
-                y += gfx::draw_wrapped(c, Face::Sans, 24, tx, y, tw, it.description, t.muted, lines) + 12;
-            if (!it.developer.empty() && y + 30 < panel.bottom() - 70)
-                gfx::draw_text(c, Face::Sans, 22, tx, y,
-                    gfx::ellipsize(Face::Sans, 22, it.developer, tw), t.faint);
-        }
-        // Press X to open the title's page (download / install / pause live there).
-        std::string action;
-        switch (s.status) {
-            case Status::Installed: action = "Open \xC2\xB7 installed, launch it"; break;
-            case Status::Installing: action = "Open \xC2\xB7 installation in progress"; break;
-            case Status::InstallIssue: action = "Open \xC2\xB7 resolve installation"; break;
-            case Status::Downloaded: action = "Open \xC2\xB7 ready to install"; break;
-            case Status::Partial: action = "Open \xC2\xB7 continue download"; break;
-            case Status::Removing: action = "Open \xC2\xB7 removal in progress"; break;
-            case Status::Queued:
-            case Status::Downloading: action = "Open \xC2\xB7 downloading"; break;
-            case Status::Paused: action = "Open \xC2\xB7 paused"; break;
-            default: action = "Open \xC2\xB7 download (" + size_text(it.size) + ")";
-        }
-        const int ay = panel.bottom() - 62;
-        const int gw = draw_button_glyph(c, kCross, tx, ay + 18, 34);
-        gfx::draw_text(c, Face::Sans, kSmallPx, tx + gw + 14, ay + 18 - gfx::font_metrics(Face::Sans, kSmallPx).line_height / 2,
-                       gfx::ellipsize(Face::Sans, kSmallPx, action, tw - gw - 14), t.muted);
+        const bool homebrew = it.category == Category::Homebrew;
+        const std::string date = homebrew ? it.latest_release_date : it.release_date;
+        std::string note = homebrew && !it.description.empty() ? it.description : date.empty() ? "" : "Released " + date;
+        for (char& ch : note) if (ch == '\n') ch = ' ';
+        gfx::draw_text(c, Face::Sans, kSmallPx, lx, ly, gfx::ellipsize(Face::Sans, kSmallPx, note, x + w - lx), t.muted);
     }
 
     int drawn_index_ = -1, drawn_top_ = -1;
@@ -1011,6 +1017,7 @@ private:
 
 class DetailsScreen : public Screen {
 public:
+    static constexpr int kCoverW = 460;
     explicit DetailsScreen(Item item) : item_(std::move(item)) {}
     ~DetailsScreen() override {
         *metadata_token_ = true;
@@ -1039,14 +1046,13 @@ public:
     void draw(Canvas& c) override {
         const Theme& t = theme();
         const std::string art = store::cover_source(item_);
-        draw_background(c);
+        draw_cover_background(c, art, kCoverW);
         const auto jobs = store::downloads().snapshot();
         const StatusInfo s = full_status(item_, jobs);
 
-        const int bw = 400, bh = box_height(bw);
-        const Rect box{kMarginX + 30, 190, bw, bh};
-        draw_game_box(c, box, art, item_.name, box_style(item_));
-        draw_badge(c, box.right() - 26, box.y + 26 + bw * 135 / 1000, 24, s.status);
+        const Rect box{kMarginX, 190, kCoverW, kCoverW};
+        draw_cover(c, box, art, item_.name, box_style(item_));
+        draw_badge(c, box.right() - 38, box.y + 38, 24, s.status);
 
         const int x = box.right() + 80, w = 1920 - kMarginX - x;
         int y = 190;
@@ -1076,10 +1082,9 @@ public:
             }
             const Rect r{bx, y, bwid, 68};
             if (on) {
-                c.fill_rounded(r, 14, t.accent);
-                c.stroke_rounded({r.x - 4, r.y - 4, r.w + 8, r.h + 8}, 17, 3, t.focus);
+                c.fill_rounded(r, r.h / 2, t.accent);
             } else {
-                c.fill_rounded(r, 14, gfx::with_alpha(t.surface_hi, 230));
+                c.fill_rounded(r, r.h / 2, gfx::with_alpha(t.text, 40));
             }
             if (gear) {
                 const Color color = on ? t.accent_text : t.text;
@@ -1125,7 +1130,16 @@ public:
             break;
         }
 
-        if (install_held && install.attention != store::InstallAttention::None) {
+        const auto* console = store::console_download_of(item_.url);
+        if (console) {
+            const bool failed = console->state == store::ConsoleState::Failed;
+            if (!failed) {
+                draw_progress(c, {x, y, std::min(w, 900), 14}, console->progress());
+                y += 26;
+            }
+            y += gfx::draw_wrapped(c, Face::Sans, kSmallPx, x, y, w, console_download_text(*console) +
+                                   (failed ? "" : ". It continues with ZPKG closed."), failed ? t.warning : t.muted, 3) + 24;
+        } else if (install_held && install.attention != store::InstallAttention::None) {
             // No bar: nothing is progressing.
         } else if (install_held && install.state != store::InstallTaskState::Failed) {
             // Only while the install runs: once it is done the bar goes, and
@@ -1345,6 +1359,12 @@ private:
             out.push_back({"Options", [this] { open_title_options(); }});
             return out;
         }
+        if (const auto* d = store::console_download_of(item.url); d && d->state != store::ConsoleState::Failed) {
+            if (d->state == store::ConsoleState::Installing) out.push_back({"Installing...", [] {}});
+            else out.push_back({"Stop", [item] { stop_console_download(item.url, item.name); }});
+            out.push_back({"Options", [this] { open_title_options(); }});
+            return out;
+        }
         const std::string install_path = item_install_path(item, jobs);
         if (store::installation_uses_file(install_path)) {
             const auto attention = store::installation_progress(install_path).attention;
@@ -1402,7 +1422,11 @@ private:
                 if (item.category == Category::Homebrew)
                     out.push_back({update_busy_ ? "Checking..." : "Check for updates", [this] { check_updates(); }});
             } else {
-                out.push_back({partial ? "Continue" : store::catalog()->config().install_after ? "Download and install" : "Download", [item] { get_item_direct(item); }});
+                out.push_back({partial ? "Continue" : store::catalog()->config().install_after ? "Download and install" : "Download", [item] { get_item_here(item); }});
+                if (!partial && store::can_install_from_url()) {
+                    out.push_back({"Download in background", [item] { get_item_console(item); }});
+                    if (!store::catalog()->config().direct_download) std::swap(out[out.size() - 1], out[out.size() - 2]);
+                }
             }
 
         }
@@ -1477,6 +1501,7 @@ struct Row {
     store::Downloads::FileState file = store::Downloads::FileState::None;
     std::string path;  // a file in the download folder
     uint64_t size = 0;  // that file's size, read when the folder is scanned
+    bool console = false;  // the console downloads it (store/console_downloads.h)
 };
 
 class DownloadsScreen : public Screen {
@@ -1491,6 +1516,14 @@ public:
         std::vector<Hint> h = {{kCircle, "Back"}, {kTouchPad, "Top"}, {kTriangle, "Clear finished"}};
         if (rows_.empty()) return h;
         const Row r = rows_[nav_.index];
+        if (r.console) {
+            const auto* d = store::console_download_of(r.item.url);
+            if (!d) return h;
+            if (d->state == store::ConsoleState::Failed) h.push_back({kCross, "Retry"});
+            if (d->state != store::ConsoleState::Installing)
+                h.push_back({kSquare, d->state == store::ConsoleState::Failed ? "Remove" : "Stop"});
+            return h;
+        }
         const bool running = r.from_job &&
                              (r.job.state == store::JobState::Queued || r.job.state == store::JobState::Downloading);
         const bool paused = r.from_job && r.job.state == store::JobState::Paused;
@@ -1531,11 +1564,18 @@ public:
             return;
         }
         // The list changes as downloads finish.
-        if (platform::now_ms() - scanned_at_ > 1500 || scanned_revision_ != store::downloads().revision()) scan();
+        if (platform::now_ms() - scanned_at_ > 1500 || scanned_revision_ != store::downloads().revision() ||
+            scanned_console_ != store::console_downloads_revision()) scan();
         if (in.press(kTouchPad)) { nav_.index = nav_.top = 0; return; }
         if (rows_.empty()) return;
         nav_.update(in, (int)rows_.size(), kVisible, false);
         const Row r = rows_[nav_.index];
+        if (r.console) {
+            const auto* d = store::console_download_of(r.item.url);
+            if (d && in.press(kCross) && d->state == store::ConsoleState::Failed) get_item_console(r.item);
+            else if (d && in.press(kSquare) && d->state != store::ConsoleState::Installing) stop_console_download(r.item.url, r.item.name);
+            return;
+        }
         const bool running = r.from_job &&
                              (r.job.state == store::JobState::Queued || r.job.state == store::JobState::Downloading);
         const bool paused = r.from_job && r.job.state == store::JobState::Paused;
@@ -1612,10 +1652,9 @@ public:
             const Rect row{kMarginX, y, kContentW - 30, kRowH - 16};
             c.fill_rounded(row, 16, on ? t.surface_hi : gfx::with_alpha(t.surface, 200));
             if (on) c.stroke_rounded({row.x - 4, row.y - 4, row.w + 8, row.h + 8}, 19, 3, t.focus);
-            const int bh = row.h - 20, bw = bh * 1000 / 1255;
-            draw_game_box(c, {row.x + 24, row.y + 10, bw, bh}, store::cover_source(r.item), r.item.name,
-                          box_style(r.item), false);
-            const int tx = row.x + 24 + bw + 32, tw = row.w - (tx - row.x) - 40;
+            const int bw = row.h - 24;
+            draw_cover(c, {row.x + 12, row.y + 12, bw, bw}, store::cover_source(r.item), r.item.name, box_style(r.item));
+            const int tx = row.x + 12 + bw + 28, tw = row.w - (tx - row.x) - 40;
             // Title and its ID on one line; the status under them; the bar on its own at the bottom.
             const int idw = gfx::text_width(Face::Sans, kSmallPx, r.item.title_id);
             gfx::draw_text(c, Face::SansBold, 30, tx, row.y + 20,
@@ -1624,7 +1663,13 @@ public:
             std::string state;
             Color state_color = t.muted;
             float progress = -1;
-            if (r.from_job) {
+            if (r.console) {
+                if (const auto* d = store::console_download_of(r.item.url)) {
+                    state = console_download_text(*d);
+                    state_color = d->state == store::ConsoleState::Failed ? t.error : t.accent;
+                    if (d->state != store::ConsoleState::Failed) progress = d->progress();
+                }
+            } else if (r.from_job) {
                 const auto& j = r.job;
                 switch (j.state) {
                     case store::JobState::Queued: {
@@ -1703,9 +1748,9 @@ public:
             } else {
                 state = "Partly downloaded  \xC2\xB7  " + lib::format_bytes(r.size);
                 if (r.item.url.empty()) state += " (not in your content lists, cannot continue)";
-                state_color = gfx::rgb(0xE59A5C);
+                state_color = t.warning;
             }
-            state = download_location_name(r.from_job ? r.job.path : r.path) + "  \xC2\xB7  " + state;
+            if (!r.console) state = download_location_name(r.from_job ? r.job.path : r.path) + "  \xC2\xB7  " + state;
             gfx::draw_text(c, Face::SansSemiBold, kSmallPx, tx, row.y + 68, gfx::ellipsize(Face::SansSemiBold, kSmallPx, state, tw),
                            state_color);
             if (progress >= 0) draw_progress(c, {tx, row.bottom() - 24, tw, 10}, progress);
@@ -1719,6 +1764,7 @@ private:
     static constexpr int kRowH = 150;
 
     static std::string row_key(const Row& row) {
+        if (row.console) return "console:" + row.item.url;
         std::string path = row.from_job ? row.job.path : row.path;
         for (const char* suffix : {".part", ".resume"})
             if (lib::ends_with(path, suffix)) { path.resize(path.size() - strlen(suffix)); break; }
@@ -1733,6 +1779,13 @@ private:
         const std::string keep = rows_.empty() ? "" : row_key(rows_[std::clamp(nav_.index, 0, (int)rows_.size() - 1)]);
         rows_.clear();
         std::set<std::string> paths;
+        scanned_console_ = store::console_downloads_revision();
+        for (const auto& d : store::console_downloads()) {
+            Row r;
+            r.item = d.item;
+            r.console = true;
+            rows_.push_back(std::move(r));
+        }
         for (const auto& j : store::downloads().snapshot()) {
             Row r;
             r.item = j.item;
@@ -1820,6 +1873,7 @@ private:
     ListNav nav_;
     uint64_t scanned_at_ = 0;
     uint64_t scanned_revision_ = 0;
+    uint64_t scanned_console_ = 0;
     std::map<std::string, uint64_t> sizes_;  // file sizes already read
     std::string space_text_;  // "12.3 GB free", for the heading
 };
@@ -1867,7 +1921,7 @@ void reload_catalog() {
             g_loading = false;
             store::set_catalog(next);
             lib::log_set_debug(next->config().debug_log);
-            set_theme(next->config().theme == "arcade" ? ThemeId::Arcade : ThemeId::Modern);
+            set_theme(theme_from_name(next->config().theme));
             store::refresh_installed();
             forget_file_states();
             // The queue (restored in main) runs once the settings it uses
@@ -2193,6 +2247,8 @@ private:
         if (index_ < 0) index_ = 1;  // the first real row, after the heading
 
         rows_.push_back({"Downloads", "", nullptr, nullptr, true});
+        rows_.push_back({"Download with", cfg.direct_download ? "ZPKG" : "The console (background)", nullptr,
+            [cat](int) { cat->config().direct_download = !cat->config().direct_download; cat->save_config(); }, false});
         rows_.push_back({"Download destination", cfg.download_to_usb ? "USB drive" : "Console", [] { open_download_location_menu(); }, nullptr, false});
         rows_.push_back({"Connections per download", std::to_string(cfg.connections) + (cfg.connections == 1 ? " (slowest)" : ""), nullptr,
                          [cat](int dir) {
@@ -2227,10 +2283,11 @@ private:
                          [] { reload_catalog(); app().toast("Reloading\xE2\x80\xA6"); }, nullptr, false});
 
         rows_.push_back({"Appearance", "", nullptr, nullptr, true});
-        rows_.push_back({"Theme", cfg.theme == "arcade" ? "Retro arcade" : "Modern", nullptr,
-                         [cat](int) {
-                             cat->config().theme = cat->config().theme == "arcade" ? "modern" : "arcade";
-                             set_theme(cat->config().theme == "arcade" ? ThemeId::Arcade : ThemeId::Modern);
+        rows_.push_back({"Theme", theme_label(theme_id()), nullptr,
+                         [cat](int dir) {
+                             const int n = (int)ThemeId::Count;
+                             set_theme((ThemeId)(((int)theme_id() + (dir < 0 ? n - 1 : 1)) % n));
+                             cat->config().theme = theme_name(theme_id());
                              cat->save_config();
                          },
                          false});

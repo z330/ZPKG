@@ -10,6 +10,7 @@
 
 #include <algorithm>
 
+#include "core/log.h"
 #include "core/worker.h"
 #include "gfx/image_cache.h"
 #include "platform/platform.h"
@@ -26,35 +27,133 @@ using namespace platform;
 
 static void compose_background(Canvas& c) {
     const Theme& t = theme();
-    c.fill_vgradient({0, 0, c.width(), c.height()}, t.bg_top, t.bg);
     if (arcade()) {
+        c.fill_vgradient({0, 0, c.width(), c.height()}, t.bg_top, t.bg);
         // A faint grid, like the test pattern of an old cabinet.
         const gfx::Color line = gfx::with_alpha(gfx::rgb(0x6A2CFF), 38);
         for (int x = 0; x < c.width(); x += 64) c.fill({x, 0, 2, c.height()}, line);
         for (int y = 0; y < c.height(); y += 64) c.fill({0, y, c.width(), 2}, line);
+        return;
+    }
+    // Top to bottom, with a glow from the top right corner. Dithered: dark
+    // gradients show bands on a television otherwise.
+    static const int kDither[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+    const int w = c.pixel_width(), h = c.pixel_height();
+    uint32_t* px = c.pixels();
+    // The colour is worked out once per 8 x 4 block, in 1/16 steps: finer
+    // than the dither, so the blocks cannot be seen.
+    constexpr int kW = 8, kH = 4;
+    std::vector<int> line((size_t)(w / kW + 1) * 3);
+    for (int y = 0; y < h; ++y) {
+        if (y % kH == 0) {
+            const float v = (float)y / h, dy = v * 0.8f;
+            for (int b = 0; b * kW < w; ++b) {
+                const float dx = 1.f - (float)(b * kW) / w;
+                const float g = std::max(0.f, 1.f - (dx * dx + dy * dy) * 1.5f), glow = g * g * 0.42f;
+                for (int k = 0; k < 3; ++k) {
+                    const float top = (t.bg_top >> (k * 8)) & 255, bottom = (t.bg >> (k * 8)) & 255;
+                    const float base = top + (bottom - top) * v, lit = (t.glow >> (k * 8)) & 255;
+                    line[(size_t)b * 3 + k] = (int)((base + (lit - base) * glow) * 16);
+                }
+            }
+        }
+        const int* dither = kDither + (y & 3) * 4;
+        uint32_t* out = px + (size_t)y * w;
+        for (int x = 0; x < w; ++x) {
+            const int* m = &line[(size_t)(x / kW) * 3];
+            const int d = dither[x & 3];
+            out[x] = 0xFF000000u | (uint32_t)std::min(255, (m[2] + d) >> 4) << 16 |
+                     (uint32_t)std::min(255, (m[1] + d) >> 4) << 8 | (uint32_t)std::min(255, (m[0] + d) >> 4);
+        }
     }
 }
 
-// Millions of pixels: composed once per theme, then each frame is one copy.
-void draw_background(Canvas& c) {
-    static gfx::Image frame;
-    static int made_for = -1;
-    if (made_for != (int)arcade() || frame.w != c.pixel_width()) {
-        made_for = (int)arcade();
-        frame.w = c.pixel_width();
-        frame.h = c.pixel_height();
-        frame.px.assign((size_t)frame.w * frame.h, 0xFF000000u);
-        frame.opaque = true;
-        frame.density = c.scale();
-        Canvas on(frame.px.data(), frame.w, frame.h, c.width(), c.height());
-        compose_background(on);
-        // Soft bands behind the header and the footer.
-        const Color bg = theme().bg;
-        on.fill_vgradient({0, 0, c.width(), kHeaderH + 10}, gfx::with_alpha(bg, 235), gfx::with_alpha(bg, 0));
-        on.fill_vgradient({0, kFooterTop - 30, c.width(), c.height() - kFooterTop + 30}, gfx::with_alpha(bg, 0),
-                          gfx::with_alpha(bg, 235));
+// A full frame drawn once and copied from then on: millions of pixels.
+struct Scene {
+    gfx::Image frame;
+    std::string made_for;
+    template <typename Compose>
+    void draw(Canvas& c, const std::string& key, Compose compose) {
+        const std::string full = key + "@" + theme_name(theme_id());
+        if (made_for != full || frame.w != c.pixel_width()) {
+            made_for = full;
+            frame.w = c.pixel_width();
+            frame.h = c.pixel_height();
+            frame.px.resize((size_t)frame.w * frame.h);  // every scene fills all of it
+            frame.opaque = true;
+            frame.density = c.scale();
+            Canvas on(frame.px.data(), frame.w, frame.h, c.width(), c.height());
+            const uint64_t from = now_ms();
+            compose(on);
+            LOG("scene: %s in %d ms", key.size() > 12 ? "cover" : key.c_str(), (int)(now_ms() - from));
+        }
+        c.draw_image(frame, 0, 0);
     }
-    c.draw_image(frame, 0, 0);
+};
+// One for the plain background, one for whichever other scene is showing.
+static Scene g_plain, g_scene;
+
+void draw_background(Canvas& c) { g_plain.draw(c, "plain", compose_background); }
+
+void draw_splash(Canvas& c) { g_scene.draw(c, "splash", compose_splash); }
+
+void draw_cover_background(Canvas& c, const std::string& art, int cover_size) {
+    const gfx::Image* img = art.empty() || arcade() ? nullptr : gfx::image_get(art, cover_size, cover_size, gfx::Fit::Cover);
+    if (!img || img->w < 16 || img->h < 16) { draw_background(c); return; }
+    g_scene.draw(c, art, [img](Canvas& on) {
+        draw_background(on);
+        // The cover averaged down to a few cells, then spread smoothly.
+        constexpr int kN = 8;
+        float cell[kN][kN][3] = {};
+        for (int cy = 0; cy < kN; ++cy)
+            for (int cx = 0; cx < kN; ++cx) {
+                const int x0 = cx * img->w / kN, x1 = (cx + 1) * img->w / kN;
+                const int y0 = cy * img->h / kN, y1 = (cy + 1) * img->h / kN;
+                int n = 0;
+                for (int y = y0; y < y1; y += 2)
+                    for (int x = x0; x < x1; x += 2, ++n)
+                        for (int k = 0; k < 3; ++k) cell[cy][cx][k] += (img->px[(size_t)y * img->w + x] >> (k * 8)) & 255;
+                for (int k = 0; k < 3; ++k) cell[cy][cx][k] /= std::max(1, n);
+            }
+        // Blended in per 8 x 4 block, like the background itself.
+        const int w = on.pixel_width(), h = on.pixel_height();
+        uint32_t* px = on.pixels();
+        const auto ease = [](float f) { return f * f * (3 - 2 * f); };
+        constexpr int kW = 8, kH = 4;
+        // One value per pixel, a channel at a time: the inner loop below is
+        // then plain arithmetic the compiler does several pixels at once.
+        std::vector<int> add[3];
+        for (auto& channel : add) channel.resize((size_t)w + kW);
+        int keep = 256;
+        for (int y = 0; y < h; ++y) {
+            if (y % kH == 0) {
+                const float fy = (float)y / h * (kN - 1), strength = 0.22f - 0.12f * y / h;
+                const int r = std::min(kN - 2, (int)fy);
+                const float ty = ease(fy - r);
+                keep = 256 - (int)(strength * 256);
+                for (int b = 0; b * kW < w; ++b) {
+                    const float fx = (float)(b * kW) / w * (kN - 1);
+                    const int q = std::min(kN - 2, (int)fx);
+                    const float tx = ease(fx - q);
+                    for (int k = 0; k < 3; ++k) {
+                        const float above = cell[r][q][k] + (cell[r][q + 1][k] - cell[r][q][k]) * tx;
+                        const float below = cell[r + 1][q][k] + (cell[r + 1][q + 1][k] - cell[r + 1][q][k]) * tx;
+                        std::fill_n(&add[k][(size_t)b * kW], kW, (int)((above + (below - above) * ty) * (256 - keep)));
+                    }
+                }
+            }
+            uint32_t* __restrict out = px + (size_t)y * w;
+            const int *__restrict blue = add[0].data(), *__restrict green = add[1].data(), *__restrict red = add[2].data();
+            const int k = keep, shift = y * 13;
+            for (int x = 0; x < w; ++x) {
+                const int p = (int)out[x], d = ((x * 7 + shift) & 15) << 4;
+                const int r = (((p >> 16) & 255) * k + red[x] + d) >> 8;
+                const int g = (((p >> 8) & 255) * k + green[x] + d) >> 8;
+                const int b = ((p & 255) * k + blue[x] + d) >> 8;
+                out[x] = 0xFF000000u | (uint32_t)(r << 16 | g << 8 | b);
+            }
+        }
+    });
 }
 
 std::string clock_text() {
@@ -67,16 +166,34 @@ std::string clock_text() {
     return text;
 }
 
-// The mark: a rounded tile with a download arrow into a tray.
-static void draw_logo(Canvas& c, int x, int y, int size) {
+void draw_mark(Canvas& c, float x, float y, float size, Color stroke, Color tray) {
+    const float th = size * 0.19f, l = x + size * 0.12f, r = x + size * 0.88f;
+    const float top = y + size * 0.13f, low = y + size * 0.87f;
+    c.line(l, top, r, top, th, stroke);
+    c.line(r, top, l, y + size * 0.62f, th, stroke);
+    c.line(l, low, r, low, th, tray);
+}
+
+// The mark is the name's Z. Returns the width.
+static int draw_wordmark(Canvas& c, int x, int y, int px, Color mark, Color text) {
+    gfx::set_pixel_text(false);  // a logo, the same in every theme
+    const int line = gfx::font_metrics(Face::SansBold, px).line_height;
+    const float size = px * 0.76f;
+    draw_mark(c, x, y + line * 0.5f - size * 0.47f, size, mark, mark);
+    const int gap = (int)(size + px * 0.08f), w = gfx::draw_text(c, Face::SansBold, px, x + gap, y, "PKG", text);
+    gfx::set_pixel_text(arcade());
+    return gap + w;
+}
+
+void compose_splash(Canvas& c) {
     const Theme& t = theme();
-    c.fill_rounded({x, y, size, size}, size / 4, t.accent);
-    const float cx = x + size / 2.f, th = size / 11.f;
-    const Color w = gfx::rgb(0xFFFFFF);
-    c.line(cx, y + size * 0.2f, cx, y + size * 0.62f, th, w);
-    c.line(cx - size * 0.18f, y + size * 0.45f, cx, y + size * 0.63f, th, w);
-    c.line(cx + size * 0.18f, y + size * 0.45f, cx, y + size * 0.63f, th, w);
-    c.line(x + size * 0.24f, y + size * 0.78f, x + size * 0.76f, y + size * 0.78f, th, w);
+    compose_background(c);
+    // The mark again, huge and faint, running off the right edge.
+    const Color faint = gfx::mix(t.bg_top, t.accent, 62);
+    draw_mark(c, 1010, -40, 1160, faint, gfx::mix(t.bg_top, t.accent, 100));
+    draw_wordmark(c, 160, 380, 170, t.accent, t.text);
+    gfx::draw_text(c, Face::Sans, 38, 166, 622, "Your packages, from your own PC.", t.muted);
+    gfx::draw_text(c, Face::SansSemiBold, 26, 166, 960, "Built by ZeeO", t.faint);
 }
 
 // A download arrow, for the header's count of running downloads.
@@ -91,9 +208,7 @@ static void draw_download_icon(Canvas& c, int x, int cy, int size, Color col) {
 void draw_header(Canvas& c, int active) {
     const Theme& t = theme();
     if (!c.visible({0, 0, c.width(), kHeaderH + 10})) return;
-    draw_logo(c, kMarginX, 44, 50);
-    const int name_w = gfx::draw_text(c, Face::SansBold, 40, kMarginX + 66, 42, "Z", t.accent);
-    gfx::draw_text(c, Face::SansBold, 40, kMarginX + 66 + name_w, 42, "PKG", t.text);
+    const int name_w = draw_wordmark(c, kMarginX, 40, 42, t.accent, t.text);
 
     const std::vector<std::string> tabs = tab_names();
     int px = 25, pad = 18;
@@ -104,21 +219,21 @@ void draw_header(Canvas& c, int active) {
         return total - gap;
     };
     int total = measure();
-    while (total > 1150 && px > 19) {  // many categories: smaller pills
+    while (total > 1160 && px > 19) {  // many categories: smaller pills
         --px;
         pad = std::max(10, pad - 1);
         total = measure();
     }
-    int x = (c.width() - total) / 2 + 40;
+    int x = kMarginX + name_w + 110;
     const int first_x = x;
     const int h = 46, y = 69 - h / 2;
     for (int i = 0; i < (int)tabs.size(); ++i) {
         const int w = gfx::text_width(Face::SansSemiBold, px, tabs[i]) + 2 * pad;
         const bool on = active == i;
-        if (on) c.fill_rounded({x, y, w, h}, h / 2, t.accent);
+        if (on) c.fill_rounded({x + pad, y + h + 2, w - 2 * pad, 5}, 2, t.accent);
         gfx::draw_text(c, Face::SansSemiBold, px, x + pad,
                        y + (h - gfx::font_metrics(Face::SansSemiBold, px).line_height) / 2, tabs[i],
-                       on ? t.accent_text : t.muted);
+                       on ? t.text : t.muted);
         x += w + gap;
     }
     if (tabs.size() > 1) {
@@ -148,27 +263,27 @@ int draw_button_glyph(Canvas& c, uint32_t button, int x, int cy, int size) {
     const Theme& t = theme();
     const int r = size / 2;
     const int cx = x + r;
-    const Color ring = t.text;
+    const Color ring = t.key_text;
     switch (button) {
         case kCross: {
-            c.fill_circle(cx, cy, r, gfx::rgb(0x2B3446));
+            c.fill_circle(cx, cy, r, t.key);
             const float d = r * 0.42f;
             c.line(cx - d, cy - d, cx + d, cy + d, size / 10.f, gfx::rgb(0x8FB4FF));
             c.line(cx - d, cy + d, cx + d, cy - d, size / 10.f, gfx::rgb(0x8FB4FF));
             return size;
         }
         case kCircle:
-            c.fill_circle(cx, cy, r, gfx::rgb(0x2B3446));
+            c.fill_circle(cx, cy, r, t.key);
             c.stroke_circle(cx, cy, (int)(r * 0.55f), std::max(2, size / 11), gfx::rgb(0xFF7B88));
             return size;
         case kSquare: {
-            c.fill_circle(cx, cy, r, gfx::rgb(0x2B3446));
+            c.fill_circle(cx, cy, r, t.key);
             const int s = (int)(r * 0.95f);
             c.stroke_rounded({cx - s / 2, cy - s / 2, s, s}, 2, std::max(2, size / 11), gfx::rgb(0xF5A3D7));
             return size;
         }
         case kTriangle: {
-            c.fill_circle(cx, cy, r, gfx::rgb(0x2B3446));
+            c.fill_circle(cx, cy, r, t.key);
             const float s = r * 0.55f, th = size / 11.f;
             const Color g = gfx::rgb(0x5FD3B8);
             c.line(cx, cy - s, cx - s * 0.95f, cy + s * 0.65f, th, g);
@@ -185,12 +300,12 @@ int draw_button_glyph(Canvas& c, uint32_t button, int x, int cy, int size) {
             if (label) {
                 const int px = size * 52 / 100;
                 const int w = gfx::text_width(Face::SansBold, px, label) + size * 2 / 3;
-                c.fill_rounded({x, cy - r, w, size}, size / 4, gfx::rgb(0x2B3446));
+                c.fill_rounded({x, cy - r, w, size}, size / 4, t.key);
                 gfx::draw_text(c, Face::SansBold, px, x + size / 3, cy - gfx::font_metrics(Face::SansBold, px).line_height / 2,
-                               label, gfx::rgb(0xDDE3EE));
+                               label, t.key_text);
                 return w;
             }
-            c.fill_circle(cx, cy, r, gfx::rgb(0x2B3446));
+            c.fill_circle(cx, cy, r, t.key);
             const int arm = size / 6, len = (int)(r * 0.75f);
             c.fill({cx - arm / 2, cy - len, arm, len * 2}, ring);
             c.fill({cx - len, cy - arm / 2, len * 2, arm}, ring);
@@ -300,78 +415,32 @@ const char* box_label(BoxStyle style) {
     }
 }
 
-void draw_game_box(Canvas& c, const Rect& r, const std::string& art, const std::string& title, BoxStyle style,
-                   bool shadow) {
-    const int radius = std::max(4, r.w / 28);
-    if (shadow) {
-        // A soft drop shadow: three widening, fading layers.
-        for (int i = 3; i >= 1; --i)
-            c.fill_rounded({r.x - i * 2 + 4, r.y + i * 3 + 4, r.w + i * 4 - 8, r.h}, radius + i * 2,
-                           gfx::with_alpha(gfx::rgb(0x000000), 34));
-    }
-    // Each case's plastic, its band at the top (where the PlayStation logo
-    // sits on the real case) and the band's lettering.
-    struct Look { Color body, band_top, band_bottom, label, rule; int shine; };
-    Look look;
-    switch (style) {
-    case BoxStyle::PS5:  // white
-        look = {gfx::rgb(0xE8EBF0), gfx::rgb(0xFAFBFD), gfx::rgb(0xFAFBFD), gfx::rgb(0x111318), gfx::rgb(0xC9CED8), 60};
-        break;
-    case BoxStyle::PS1:  // the grey of the original console, black band
-        look = {gfx::rgb(0x7A7D85), gfx::rgb(0x2C2E33), gfx::rgb(0x111214), gfx::rgb(0xF2F3F5), gfx::rgb(0x55585E), 60};
-        break;
-    case BoxStyle::PS2:  // black DVD case
-        look = {gfx::rgb(0x121419), gfx::rgb(0x2B2F38), gfx::rgb(0x07080B), gfx::rgb(0xFFFFFF), gfx::rgb(0x3A3F4A), 45};
-        break;
-    case BoxStyle::PS3:  // smoked Blu-ray case, silver band
-        look = {gfx::rgb(0x3A3E46), gfx::rgb(0xE2E5EA), gfx::rgb(0x9DA2AB), gfx::rgb(0x111318), gfx::rgb(0x6E737C), 55};
-        break;
-    case BoxStyle::PSP:  // clear UMD case, black band
-        look = {gfx::rgb(0xE4E7EC), gfx::rgb(0x1C1D21), gfx::rgb(0x050506), gfx::rgb(0xFFFFFF), gfx::rgb(0x8C929C), 80};
-        break;
-    default:  // PS4: translucent blue plastic
-        look = {gfx::rgb(0x1E4FD2), gfx::rgb(0x2A6FE6), gfx::rgb(0x0B3C9E), gfx::rgb(0xFFFFFF), gfx::rgb(0x0B3C9E), 70};
-        break;
-    }
-    c.fill_rounded(r, radius, look.body);
-    const int f = std::max(3, r.w * 3 / 100);         // the plastic rim around the insert
-    const int band = std::max(14, r.w * 135 / 1000);  // the platform band at the top
-    const Rect insert{r.x + f, r.y + f, r.w - 2 * f, r.h - 2 * f};
-    const Rect band_r{insert.x, insert.y, insert.w, band};
-    c.fill_vgradient(band_r, look.band_top, look.band_bottom);
-    // The case and its cover are pictures: their lettering keeps the sans
-    // font in every theme (the pixel font does not fit a small case).
+void draw_cover(Canvas& c, const Rect& r, const std::string& art, const std::string& title, BoxStyle style) {
+    const int radius = std::max(6, r.w / 16);
+    const gfx::Image* img = art.empty() ? nullptr : gfx::image_get(art, r.w, r.h, gfx::Fit::Cover);
+    // Covers are pictures: their lettering keeps the sans font in every theme
+    // (the pixel font does not fit a small card).
     gfx::set_pixel_text(false);
-    const int lpx = std::max(10, band * 64 / 100);
-    const int ly = band_r.y + (band - gfx::font_metrics(Face::SansBold, lpx).line_height) / 2;
-    gfx::draw_text(c, Face::SansBold, lpx, band_r.x + band * 4 / 10, ly, box_label(style), look.label);
-    if (style != BoxStyle::PS4) c.fill({band_r.x, band_r.bottom() - 1, band_r.w, 1}, look.rule);
-
-    // The cover art fills the window below the band (square icons lose a little at the sides).
-    const Rect window{insert.x, insert.y + band, insert.w, insert.h - band};
-    const gfx::Image* img = art.empty() ? nullptr : gfx::image_get(art, window.w, window.h, gfx::Fit::Cover);
     if (img) {
-        c.push_clip(window);
-        c.draw_image(*img, window.x + (window.w - img->lw()) / 2, window.y + (window.h - img->lh()) / 2);
-        c.pop_clip();
+        c.draw_image_rounded(*img, r.x, r.y, radius);
     } else {
-        // A generated cover: a colour from the title, with the title on it.
+        // A plain card: a colour from the title, with the title on it.
         uint32_t hash = 2166136261u;
         for (char ch : title) hash = (hash ^ (uint8_t)ch) * 16777619u;
-        static const Color palette[] = {gfx::rgb(0x2C3E66), gfx::rgb(0x4A3B66), gfx::rgb(0x284F4A), gfx::rgb(0x5A3B33),
-                                        gfx::rgb(0x23394D), gfx::rgb(0x3F3570), gfx::rgb(0x55354A), gfx::rgb(0x2E4766)};
-        const Color base = palette[hash % 8];
-        c.fill_vgradient(window, gfx::mix(base, gfx::rgb(0xFFFFFF), 30), base);
-        const int px = std::max(14, window.w / 9);
-        const int pad = window.w / 10;
-        gfx::draw_wrapped(c, Face::SansBold, px, window.x + pad, window.y + window.h / 5, window.w - 2 * pad, title,
-                          gfx::rgb(0xF2F4F8), 4);
+        static const Color palette[] = {gfx::rgb(0x7A3B2E), gfx::rgb(0x2F5D62), gfx::rgb(0x5B4378), gfx::rgb(0x6B5A2B),
+                                        gfx::rgb(0x34597A), gfx::rgb(0x7A3557), gfx::rgb(0x3F6146), gfx::rgb(0x5A4A45)};
+        c.fill_rounded(r, radius, palette[hash % 8]);
+        const int px = std::max(14, r.w / 9), pad = r.w / 10;
+        gfx::draw_wrapped(c, Face::SansBold, px, r.x + pad, r.y + pad, r.w - 2 * pad, title, gfx::rgb(0xF7F2EF), 4);
         if (!art.empty() && gfx::image_state(art) == gfx::ImageState::Loading)
-            draw_spinner(c, window.x + window.w / 2, window.bottom() - window.h / 6, std::max(8, window.w / 16));
+            draw_spinner(c, r.right() - pad - r.w / 14, r.bottom() - pad - r.w / 14, std::max(8, r.w / 16));
+    }
+    if (style != BoxStyle::PS4 && r.w >= 120) {
+        const int px = std::max(16, r.w / 12), at = r.w / 18;
+        draw_chip(c, r.x + at, r.bottom() - at - (px * 3 / 2 + 4), box_label(style), gfx::rgb(0xFFFFFF),
+                  gfx::with_alpha(gfx::rgb(0x000000), 190), px);
     }
     gfx::set_pixel_text(arcade());
-    // A highlight along the spine side of the plastic.
-    c.fill({r.x + f / 2, r.y + radius, std::max(1, f / 2), r.h - 2 * radius}, gfx::with_alpha(gfx::rgb(0xFFFFFF), look.shine));
 }
 
 bool ListNav::update(const Input& in, int count, int visible, bool paging) {

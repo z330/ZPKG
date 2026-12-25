@@ -1,5 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <changeinfo>
+  <changes app_ver="01.02">
+    <![CDATA[
+- New look: new icon, launch picture and loading screen; whole square covers; the selected game shown large above a wider grid
+- Five themes: Ember, Lagoon, Orchid, Daylight and Retro arcade (Settings > Theme)
+    ]]>
+  </changes>
+  <changes app_ver="01.01">
+    <![CDATA[
+- Download in background: the console downloads and installs by itself, with ZPKG closed or a game running
+    ]]>
+  </changes>
   <changes app_ver="01.00">
     <![CDATA[
 ZPKG by ZeeO, based on FPKGi+ 01.08 by jw-notes:

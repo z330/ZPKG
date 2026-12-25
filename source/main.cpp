@@ -19,6 +19,7 @@
 #include "store/installer.h"
 #include "store/service.h"
 #include "ui/app.h"
+#include "ui/theme.h"
 #include "ui/screens.h"
 
 #ifdef LIB_HOST
@@ -60,6 +61,7 @@ int main(int argc, char** argv) {
     platform::enable_usb_access();
     if (!store::installer_init()) LOG("installer: %s", store::installer_problem().c_str());
     store::catalog()->load_settings();
+    ui::set_theme(ui::theme_from_name(store::catalog()->config().theme));  // the opening picture uses it
     lib::make_dirs(lib::join_path(platform::data_root(), "ContentJSONs"));
     lib::make_dirs(lib::join_path(platform::data_root(), "Downloads"));
     lib::archive_restore_session(lib::join_path(platform::data_root(), "archive-session.json"));

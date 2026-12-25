@@ -29,10 +29,15 @@ constexpr int kHeadPx = 34;
 constexpr int kBodyPx = 28;
 constexpr int kSmallPx = 23;
 
-// A game box is as tall as a real PS4 case: 1.255 x its width.
-inline int box_height(int width) { return width * 1255 / 1000; }
-
 void draw_background(gfx::Canvas& c);
+// The background tinted with a blurred copy of a cover (the plain one until it loads).
+void draw_cover_background(gfx::Canvas& c, const std::string& art, int cover_size);
+// The opening picture, shown until the lists are ready; the package's launch
+// picture (sce_sys/pic1.png) is the same drawing.
+void compose_splash(gfx::Canvas& c);
+void draw_splash(gfx::Canvas& c);
+// The mark: a Z whose stroke drops into a tray.
+void draw_mark(gfx::Canvas& c, float x, float y, float size, gfx::Color stroke, gfx::Color tray);
 // `active`: the highlighted tab (-1: none).
 void draw_header(gfx::Canvas& c, int active);
 void draw_footer(gfx::Canvas& c, const std::vector<Hint>& hints);
@@ -49,16 +54,13 @@ int draw_chip(gfx::Canvas& c, int x, int y, const std::string& text, gfx::Color 
 int chip_width(const std::string& text, int px = 22);
 std::string clock_text();
 
-// The case a title is drawn in.
+// The console a title is for: named on its cover when it is not the PS4.
 enum class BoxStyle { PS4, PS5, PS1, PS2, PS3, PSP };
 const char* box_label(BoxStyle style);  // "PS4", "PS2", ...
 
-// A game in its case: PS4 (blue, with the PS4 band), PS5 (white band), PS1
-// (grey), PS2 (black), PS3 (smoked, silver band) or PSP (clear, black band), the cover art filling the
-// window below the band. `art` is an image-cache source; until it loads, a
-// generated cover shows the title.
-void draw_game_box(gfx::Canvas& c, const gfx::Rect& r, const std::string& art, const std::string& title, BoxStyle style,
-                   bool shadow = true);
+// A title's square cover with rounded corners. `art` is an image-cache
+// source; until it loads, a plain card shows the title.
+void draw_cover(gfx::Canvas& c, const gfx::Rect& r, const std::string& art, const std::string& title, BoxStyle style);
 
 // Focus for a vertical list: index, and the first visible row.
 struct ListNav {

@@ -25,7 +25,7 @@ HOST_CC     ?= gcc
 APP_VERSION := $(shell python3 -c 'import json;print(json.load(open("version.json"))["app_version"])')
 
 APP_SOURCES := $(wildcard source/core/*.cpp source/gfx/*.cpp source/store/catalog.cpp source/store/covers.cpp \
-                 source/store/downloads.cpp source/store/installer.cpp source/store/metadata.cpp source/store/open_media.cpp source/store/homebrew_updates.cpp source/ui/*.cpp) \
+                 source/store/downloads.cpp source/store/installer.cpp source/store/console_downloads.cpp source/store/metadata.cpp source/store/open_media.cpp source/store/homebrew_updates.cpp source/ui/*.cpp) \
                source/net/http.cpp source/net/url.cpp source/net/archive.cpp source/net/certificates.cpp
 WEBP_SOURCES := $(wildcard third_party/libwebp/src/dec/*.c third_party/libwebp/src/dsp/*.c \
                   third_party/libwebp/src/utils/*.c)

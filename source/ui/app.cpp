@@ -16,6 +16,7 @@
 #include "gfx/font.h"
 #include "platform/platform.h"
 #include "store/downloads.h"
+#include "store/console_downloads.h"
 #include "store/installer.h"
 #include "ui/widgets.h"
 
@@ -157,6 +158,7 @@ void App::run() {
         store::refresh_installed();
         for (const std::string& m : store::downloads().tick()) toast(m);
         for (const std::string& m : store::installer_tick()) toast(m);
+        for (const std::string& m : store::console_downloads_tick()) toast(m);
         Screen* top = stack_.back().get();
 
         // L1 / R1 change tab on any tab's root screen.

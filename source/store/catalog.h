@@ -82,7 +82,7 @@ struct Config {
     bool populate_via_web = false;
     bool debug_log = false;  // Settings: write every network request to the log
     int connections = 4;         // connections used at once for one download (1 to lib::kMaxConnectionsPerDownload)
-    std::string theme = "modern";  // "modern" or "arcade" (ui/theme.h)
+    std::string theme = "ember";  // ui/theme.h
     std::string homebrew_category = "All";
     std::string sort = "name";  // name, size, region, titleID
     bool ascending = true;
