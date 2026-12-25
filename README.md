@@ -22,7 +22,7 @@ You need a jailbroken PS4 running GoldHEN, and a PC with Python 3.9 or later on 
        python3 server/zpkg_server.py serve -d /path/to/games
 
    It prints its address, such as `http://192.168.0.10:8099`. Open that in a browser to see your packages.
-2. Build the app (below), and install the PKG with the PS4's Package Installer.
+2. Download the PKG from [Releases](https://github.com/z330/ZPKG/releases/latest) (or build it, below), and install it with the PS4's Package Installer.
 3. In ZPKG, enter the address in **Settings > Game server**.
 
 Give the PC a fixed address in your router, so it does not change.
