@@ -104,7 +104,7 @@ void put_number(int fd, unsigned long value) {
 }
 
 void put_report(int fd, int signal, const char* name, uintptr_t fault, uintptr_t pc, uintptr_t main_at) {
-    put(fd, "FPKGi+ crashed: signal ");
+    put(fd, "ZPKG crashed: signal ");
     put_number(fd, (unsigned long)signal);
     put(fd, " (");
     put(fd, name);

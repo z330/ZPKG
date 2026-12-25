@@ -7,6 +7,8 @@
 #include "ui/screens.h"
 #include "ui/theme.h"
 
+#include <stdlib.h>
+
 #include <algorithm>
 
 #include "core/log.h"
@@ -15,7 +17,6 @@
 #include "platform/platform.h"
 #include "store/downloads.h"
 #include "store/installer.h"
-#include "store/updater.h"
 #include "ui/widgets.h"
 
 #ifdef LIB_HOST
@@ -79,8 +80,34 @@ void App::apply_pending() {
     if (stack_.empty()) stack_.push_back(make_tab_screen(0));
 }
 
-void App::draw() {
+void App::draw(bool moved_only) {
     gfx::Canvas c(canvas(), frame_width(), frame_height(), kWidth, kHeight);
+    // The canvas still holds the last frame: a cursor move draws only over
+    // the parts it changed.
+    std::vector<gfx::Rect> parts;
+    if (moved_only && stack_.size() == 1 && stack_[0]->changed_parts(parts)) {
+        for (const gfx::Rect& r : parts) {
+            c.push_clip(r);
+            draw_all(c);
+            c.pop_clip();
+        }
+#ifdef LIB_HOST
+        // FPKGI_CHECK_PARTS: a partial frame must equal the same frame drawn whole.
+        if (getenv("FPKGI_CHECK_PARTS")) {
+            const size_t n = (size_t)frame_width() * frame_height();
+            const std::vector<uint32_t> partial(canvas(), canvas() + n);
+            draw_all(c);
+            size_t wrong = 0;
+            for (size_t i = 0; i < n; ++i) wrong += partial[i] != canvas()[i];
+            LOG("parts: %zu drawn, %zu pixels wrong", parts.size(), wrong);
+        }
+#endif
+        return;
+    }
+    draw_all(c);
+}
+
+void App::draw_all(gfx::Canvas& c) {
     // Draw from the topmost non-overlay screen upwards.
     size_t first = stack_.size() - 1;
     while (first > 0 && stack_[first]->overlay()) --first;
@@ -116,7 +143,7 @@ void App::run() {
     switch_tab(0);
     apply_pending();
     bool toast_visible = false, blink_was = false;
-    uint64_t last_progress = 0;
+    uint64_t last_progress = 0, last_spin = 0, worst_tick = 0;
     // How long frames take, for the debug log (a slow screen shows up here).
     uint64_t stats_since = now_ms(), draw_ms = 0, present_ms = 0, worst_ms = 0;
     int frames = 0;
@@ -124,18 +151,12 @@ void App::run() {
 #ifdef LIB_HOST
         if (host::quit_requested()) break;
 #endif
+        const uint64_t tick_from = now_ms();
         const Input in = input_.read();
         const bool worked = lib::run_completions();
         store::refresh_installed();
         for (const std::string& m : store::downloads().tick()) toast(m);
         for (const std::string& m : store::installer_tick()) toast(m);
-        for (const std::string& m : store::update_blocker_tick()) toast(m);
-        // A newer FPKGi+: said once, wherever the user is.
-        static bool update_told = false;
-        if (!update_told && store::updater::state() == store::updater::State::Available) {
-            update_told = true;
-            toast("FPKGi+ " + store::updater::available_version() + " is available: Settings > System > Software update");
-        }
         Screen* top = stack_.back().get();
 
         // L1 / R1 change tab on any tab's root screen.
@@ -150,30 +171,27 @@ void App::run() {
         const bool toast_now = !toast_.empty() && now_ms() < toast_until_;
         // A running download moves its numbers: redraw twice a second.
         bool progress = false;
-        const auto update_state = store::updater::state();
-        const bool updating = update_state == store::updater::State::Checking ||
-                              update_state == store::updater::State::Downloading;
-        if ((store::downloads().active() > 0 || updating) && now_ms() - last_progress >= 500) {
+        if (store::downloads().active() > 0 && now_ms() - last_progress >= 500) {
             last_progress = now_ms();
             progress = true;
         }
-        // The update check finishing (or failing) changes what Settings shows.
-        static store::updater::State last_update_state = update_state;
-        if (update_state != last_update_state) {
-            last_update_state = update_state;
+        // Spinners turn ten times a second: a whole frame is drawn for each step.
+        if ((stack_.back()->animating() || lib::jobs_in_flight() > 0) && now_ms() - last_spin >= 100) {
+            last_spin = now_ms();
             progress = true;
         }
         // The arcade cursor blinks: one redraw each time it changes.
         const bool blink_now = arcade() && blink_on();
         const bool blinked = arcade() && blink_now != blink_was;
         blink_was = blink_now;
-        const bool dirty = take_redraw() || worked || blinked || in.pressed || in.repeated || in.held || in.rx || in.ry ||
-                           in.lx || in.ly || stack_.back()->animating() || toast_now != toast_visible ||
-                           lib::jobs_in_flight() > 0 || progress;
+        const bool whole = take_redraw() || worked || blinked || in.rx || in.ry || toast_now || toast_visible || progress ||
+                           (in.pressed & ~(kLeft | kRight | kUp | kDown));
+        const bool dirty = whole || in.pressed || in.repeated;
+        worst_tick = std::max(worst_tick, now_ms() - tick_from);
         toast_visible = toast_now;
         if (dirty) {
             const uint64_t t0 = now_ms();
-            draw();
+            draw(!whole);
             const uint64_t t1 = now_ms();
             present();
             const uint64_t t2 = now_ms();
@@ -186,8 +204,9 @@ void App::run() {
         }
         if (now_ms() - stats_since >= 20000) {
             if (frames > 0)
-                LOGD("frames: %d in 20 s, drawing %.1f ms each (worst %d ms), showing %.1f ms each", frames,
-                     (double)draw_ms / frames, (int)worst_ms, (double)present_ms / frames);
+                LOG("frames: %d in 20 s, drawing %.1f ms each (worst %d ms), showing %.1f ms each, longest wait between %d ms",
+                    frames, (double)draw_ms / frames, (int)worst_ms, (double)present_ms / frames, (int)worst_tick);
+            worst_tick = 0;
             stats_since = now_ms();
             draw_ms = present_ms = worst_ms = 0;
             frames = 0;

@@ -443,7 +443,7 @@ void notify_on_screen(const std::string& text) {
     req.type = NotificationRequest;
     req.targetId = -1;
     req.useIconImageUri = 1;
-    snprintf(req.iconUri, sizeof req.iconUri, "%s", "/user/appmeta/FPKP00001/icon0.png");
+    snprintf(req.iconUri, sizeof req.iconUri, "%s", "/user/appmeta/ZPKG00001/icon0.png");
     snprintf(req.message, sizeof req.message, "%s", text.c_str());
     const int rc = sceKernelSendNotificationRequest(0, &req, sizeof req, 0);
     LOG("update blocker: notification -> 0x%08x", (unsigned)rc);

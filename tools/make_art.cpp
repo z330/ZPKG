@@ -83,10 +83,8 @@ static void icon(const std::string& path) {
     arrow(c, cx - 50, cy - 52, 100, rgb(0x2F7BFF));
     // The name.
     c.fill_vgradient({0, 380, n, n - 380}, gfx::with_alpha(rgb(0x061235), 0), rgb(0x061235));
-    const int fw = gfx::text_width(Face::SansBold, 84, "FPKGi+");
-    const int pw = gfx::text_width(Face::SansBold, 84, "+");
-    gfx::draw_text(c, Face::SansBold, 84, (n - fw) / 2, 392, "FPKGi", rgb(0xFFFFFF));
-    gfx::draw_text(c, Face::SansBold, 84, (n + fw) / 2 - pw, 392, "+", rgb(0x5FA8FF));
+    const int fw = gfx::text_width(Face::SansBold, 84, "ZPKG");
+    gfx::draw_text(c, Face::SansBold, 84, (n - fw) / 2, 392, "ZPKG", rgb(0xFFFFFF));
     printf(save_png(px, n, n, path) ? "wrote %s\n" : "FAILED %s\n", path.c_str());
 }
 
@@ -114,9 +112,8 @@ static void picture(const std::string& path) {
     c.fill_vgradient({0, 560, w, h - 560}, gfx::with_alpha(rgb(0x0A0F1C), 90), rgb(0x0A0F1C));
     c.fill_rounded({120, 250, 150, 150}, 34, rgb(0x2F7BFF));
     arrow(c, 138, 266, 114, rgb(0xFFFFFF));
-    const int tw = gfx::draw_text(c, Face::SansBold, 130, 310, 236, "FPKGi", rgb(0xE9EEF7));
-    gfx::draw_text(c, Face::SansBold, 130, 310 + tw + 4, 236, "+", rgb(0x2F7BFF));
-    gfx::draw_text(c, Face::Sans, 40, 316, 420, "Your FPKGi content, as a store.", rgb(0x9AA6BD));
+    gfx::draw_text(c, Face::SansBold, 130, 310, 236, "ZPKG", rgb(0xE9EEF7));
+    gfx::draw_text(c, Face::Sans, 40, 316, 420, "Your own packages, from your own PC. Built by ZeeO.", rgb(0x9AA6BD));
     printf(save_png(px, w, h, path) ? "wrote %s\n" : "FAILED %s\n", path.c_str());
 }
 

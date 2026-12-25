@@ -26,6 +26,9 @@ public:
     virtual void draw(gfx::Canvas& c) = 0;
     // True while something moves on its own (a spinner, a download).
     virtual bool animating() const { return false; }
+    // Called when only the D-pad moved since the last frame: the parts of the
+    // screen (logical) that changed, or false to have all of it drawn.
+    virtual bool changed_parts(std::vector<gfx::Rect>&) { return false; }
     // Called when the screen becomes the top one again.
     virtual void resumed() {}
     // Overlays (menus, the keyboard, dialogs) draw over the screen below.

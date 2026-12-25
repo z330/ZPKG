@@ -1,3 +1,8 @@
+ZPKG by ZeeO, a modified version of FPKGi+ (modified December 2026).
+Based on FPKGi+ by jw-notes - https://github.com/jw-notes
+Changes: see assets/changeinfo.xml. The original notice follows. The trailer
+player and its libraries (MPV, FFmpeg and the rest) are not in this version.
+
 FPKGi+
 Copyright (C) 2026 jw-notes <https://github.com/jw-notes>
 

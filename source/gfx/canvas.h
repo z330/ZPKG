@@ -56,6 +56,8 @@ public:
     int px(int v) const;
     Rect px(const Rect& r) const;
 
+    // False when nothing of `r` (logical) can be seen through the clip.
+    bool visible(const Rect& r) const { return !px(r).intersect(clip_).empty(); }
     void push_clip(const Rect& r);
     void pop_clip();
     // The clip in real pixels.

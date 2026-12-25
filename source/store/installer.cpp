@@ -17,6 +17,11 @@
 #include <map>
 
 #include "core/fs.h"
+#include <pthread.h>
+
+#include <memory>
+#include <mutex>
+
 #include "core/log.h"
 #include "core/text.h"
 #include "core/usb_ftp.h"
@@ -72,24 +77,48 @@ std::string system_root() {
 #endif
 }
 
-void refresh_installed(bool force) {
-    // Poll while the UI remains open, as well as when screens resume.
-    const uint64_t now = platform::now_ms();
-    if (g_scanned && !force && now - g_scanned_at < 4000) return;
-    g_scanned_at = now;
-    const auto old_apps = g_apps, old_patches = g_patches, old_addcont = g_addcont;
-    g_apps.clear();
-    g_patches.clear();
-    g_addcont.clear();
+namespace {
+
+struct Scan { std::set<std::string> apps, patches, addcont; };
+std::mutex g_scan_lock;            // guards the four below
+std::unique_ptr<Scan> g_scan_ready;
+bool g_scan_running = false;
+uint64_t g_scan_wanted = 0;        // a forced scan makes one already running stale
+
+// Opens every installed title's package and asks the console about it: slow
+// with a hundred titles, so never on the UI thread while it is drawing.
+Scan scan_all() {
+    static std::mutex one_at_a_time;
+    std::lock_guard<std::mutex> l(one_at_a_time);
+    Scan out;
     // The console's own storage, then an extended-storage drive's.
     for (const std::string& root : {system_root(), std::string("/mnt/ext0/user"), std::string("/mnt/ext1/user")}) {
-        scan(lib::join_path(root, "app"), g_apps, "app.pkg");
-        scan(lib::join_path(root, "patch"), g_patches, "patch.pkg");
-        scan(lib::join_path(root, "addcont"), g_addcont);
+        scan(lib::join_path(root, "app"), out.apps, "app.pkg");
+        scan(lib::join_path(root, "patch"), out.patches, "patch.pkg");
+        scan(lib::join_path(root, "addcont"), out.addcont);
 #ifdef LIB_HOST
         break;
 #endif
     }
+    return out;
+}
+
+void* scan_thread(void*) {
+    platform::background_thread_priority();
+    uint64_t wanted;
+    { std::lock_guard<std::mutex> l(g_scan_lock); wanted = g_scan_wanted; }
+    auto found = std::make_unique<Scan>(scan_all());
+    std::lock_guard<std::mutex> l(g_scan_lock);
+    if (wanted == g_scan_wanted) g_scan_ready = std::move(found);
+    g_scan_running = false;
+    return nullptr;
+}
+
+void use_scan(Scan& found) {
+    const bool changed = g_apps != found.apps || g_patches != found.patches || g_addcont != found.addcont;
+    g_apps.swap(found.apps);
+    g_patches.swap(found.patches);
+    g_addcont.swap(found.addcont);
     for (auto it = g_removing.begin(); it != g_removing.end();) {
         if (!g_apps.count(*it)) it = g_removing.erase(it);
         else ++it;
@@ -97,10 +126,47 @@ void refresh_installed(bool force) {
     if (!g_scanned) LOG("installed: %zu apps, %zu updates, %zu add-on folders", g_apps.size(), g_patches.size(),
                         g_addcont.size());
     g_scanned = true;
-    if (g_apps != old_apps || g_patches != old_patches || g_addcont != old_addcont) {
+    if (changed) {
         ++g_installed_revision;
         platform::request_redraw();
     }
+}
+
+}  // namespace
+
+// Called every frame. `force` scans here and now (just after an install or a
+// removal); otherwise the last finished background scan is taken in and, now
+// and then, the next one started: often only while a removal is awaited.
+void refresh_installed(bool force) {
+    const uint64_t now = platform::now_ms();
+    if (force) {
+        { std::lock_guard<std::mutex> l(g_scan_lock); ++g_scan_wanted; g_scan_ready.reset(); }
+        Scan found = scan_all();
+        g_scanned_at = now;
+        use_scan(found);
+        return;
+    }
+    std::unique_ptr<Scan> ready;
+    bool start = false;
+    {
+        std::lock_guard<std::mutex> l(g_scan_lock);
+        ready = std::move(g_scan_ready);
+        const uint64_t every = g_removing.empty() ? 30000 : 4000;
+        if (!g_scan_running && !ready && (!g_scanned_at || now - g_scanned_at >= every)) start = g_scan_running = true;
+    }
+    if (ready) use_scan(*ready);
+    if (!start) return;
+    g_scanned_at = std::max<uint64_t>(1, now);
+    pthread_t thread;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 512 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&thread, &attr, scan_thread, nullptr) != 0) {
+        std::lock_guard<std::mutex> l(g_scan_lock);
+        g_scan_running = false;
+    }
+    pthread_attr_destroy(&attr);
 }
 
 uint64_t installed_revision() { return g_installed_revision; }
@@ -167,9 +233,9 @@ void app_removal_started(const Item& item) {
 std::string app_delete_problem(const Item& item) {
     if (item.title_id.size() != 9 || item.title_id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != std::string::npos)
         return "This app has an invalid title ID.";
-    if (item.title_id == "FPKP00001" ||
+    if (item.title_id == "ZPKG00001" ||
         (lib::starts_with(item.title_id, "NPXS") && item.title_id != "NPXS39041"))
-        return "This title cannot be removed from FPKGi+.";
+        return "This title cannot be removed from ZPKG.";
     if (item.category == Category::Updates || item.category == Category::DLC || item.category == Category::Themes)
         return "Select the installed app itself to remove it.";
     if (!is_installed(item)) return "This app is not installed.";
@@ -679,7 +745,7 @@ bool parse_package_header(const std::string& b, PackageHeader& out) {
 }
 
 std::string self_install_problem(const std::string& source, const Item& item) {
-    constexpr const char* kSelf = "FPKP00001";
+    constexpr const char* kSelf = "ZPKG00001";
     bool self = item.title_id == kSelf;
     // Local files are checked by their header too: a PKG found in a folder
     // (such as a downloaded update) has no catalogue title ID.
@@ -688,8 +754,8 @@ std::string self_install_problem(const std::string& source, const Item& item) {
         self = read_package_header(source, header) && header.content_id.find(std::string("-") + kSelf + "_") != std::string::npos;
     }
     if (!self) return "";
-    LOG("installer: refused to install FPKGi+'s own package %s", source.c_str());
-    return "FPKGi+ cannot install its own update while it is running. Close FPKGi+, then install the PKG from "
+    LOG("installer: refused to install ZPKG's own package %s", source.c_str());
+    return "ZPKG cannot install its own update while it is running. Close ZPKG, then install the PKG from "
            "Debug Settings > Game > Package Installer.";
 }
 

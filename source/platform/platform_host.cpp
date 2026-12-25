@@ -111,9 +111,9 @@ int g_frame_w = kWidth, g_frame_h = kHeight;
 bool init() {
     g_canvas.assign((size_t)kWidth * kHeight, 0xFF000000);
     const char* root = getenv("FPKGI_DATA");
-    g_root = root ? root : "/tmp/fpkgi-plus-host";
+    g_root = root ? root : "/tmp/zpkg-host";
     lib::make_dirs(g_root);
-    lib::log_open(g_root + "/fpkgi-plus.log");
+    lib::log_open(g_root + "/zpkg.log");
     return true;
 }
 

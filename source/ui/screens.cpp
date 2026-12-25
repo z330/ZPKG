@@ -19,8 +19,8 @@
 #include "core/text.h"
 #include "core/worker.h"
 #include "gfx/image_cache.h"
-#include "net/archive.h"
 #include "net/http.h"
+#include "net/url.h"
 #include "platform/platform.h"
 #include "store/covers.h"
 #include "store/service.h"
@@ -28,7 +28,6 @@
 #include "store/installer.h"
 #include "store/metadata.h"
 #include "store/homebrew_updates.h"
-#include "store/updater.h"
 #include "ui/app.h"
 #include "ui/overlays.h"
 #include "ui/widgets.h"
@@ -41,6 +40,7 @@
 
 namespace ui {
 void choose_usb_drive(std::function<void()> selected);
+void refresh_catalog();
 
 std::string download_location_name(const std::string& path);  // "Console", "USB drive 0"
 
@@ -299,7 +299,7 @@ void open_install_recovery(const std::string& path, const std::string& name) {
     if (progress.attention == store::InstallAttention::VerificationStalled)
         items.push_back({"Stop waiting", nullptr, [path, name, report] {
             confirm("Stop waiting for " + name + "?",
-                    "FPKGi+ asks the console to release this install task. The title is not marked as installed and the "
+                    "ZPKG asks the console to release this install task. The title is not marked as installed and the "
                     "PKG is kept, so Install can be tried again.",
                     "Stop waiting", [path, report] {
                         std::string message;
@@ -310,7 +310,7 @@ void open_install_recovery(const std::string& path, const std::string& name) {
     MenuItem forget{"Forget install task", nullptr, [path, name, report] {
         confirm("Forget the install task for " + name + "?",
                 "Only after its entry is gone from Notifications > Downloads on the console (removed, or finished there). "
-                "FPKGi+ stops tracking the task and protecting the PKG. The PKG itself is kept.",
+                "ZPKG stops tracking the task and protecting the PKG. The PKG itself is kept.",
                 "Forget task", [path, report] {
                     std::string message;
                     store::abandon_installation(path, true, message);
@@ -321,45 +321,6 @@ void open_install_recovery(const std::string& path, const std::string& name) {
     items.push_back(forget);
     open_menu("Resolve installation", std::move(items), progress.message);
 }
-
-// The focused title's cover, enlarged until it is a blur, behind the page.
-class Backdrop {
-public:
-    // The blurred cover under two gradients used to be blended every frame
-    // (millions of pixels): it is composed once per cover and theme, then
-    // each frame is one plain copy.
-    void draw(Canvas& c, const std::string& art) {
-        const bool plain = arcade() || art.empty();
-        const std::string want = plain ? std::string(arcade() ? "arcade" : "plain") : art;
-        if (want != source_ || c.pixel_width() != frame_.w) {
-            const gfx::Image* small = plain ? nullptr : gfx::image_get(art, 32, 18, gfx::Fit::Cover);
-            if (plain || small || frame_.empty()) {
-                frame_.w = c.pixel_width();
-                frame_.h = c.pixel_height();
-                frame_.px.assign((size_t)frame_.w * frame_.h, 0xFF000000u);
-                frame_.opaque = true;
-                frame_.density = c.scale();
-                Canvas on(frame_.px.data(), frame_.w, frame_.h, c.width(), c.height());
-                draw_background(on);
-                if (small) {
-                    // Bilinear enlargement of a tiny copy: a soft blur for free.
-                    gfx::Image blur = gfx::scale_image(*small, frame_.w, frame_.h);
-                    blur.density = c.scale();
-                    on.draw_image(blur, 0, 0, 80);
-                    const Theme& t = theme();
-                    // Darker towards the bottom, where text sits.
-                    on.fill_vgradient({0, 0, c.width(), c.height()}, gfx::with_alpha(t.bg, 120), gfx::with_alpha(t.bg, 225));
-                }
-                if (plain || small) source_ = want;  // else: the cover is still loading, asked again next frame
-            }
-        }
-        c.draw_image(frame_, 0, 0);
-    }
-
-private:
-    std::string source_;
-    gfx::Image frame_;
-};
 
 // ---- the store tab -----------------------------------------------------------------
 
@@ -382,7 +343,7 @@ public:
     bool animating() const override { return g_loading; }
 
     std::vector<Hint> hints() const override {
-        return {{kCircle, "Quit"}, {kTriangle, "Sort & filter"}, {kSquare, "Search"}, {kOptions, "Queue"},
+        return {{kCircle, "Quit"}, {kTouchPad, "Refresh"}, {kTriangle, "Sort & filter"}, {kSquare, "Search"}, {kOptions, "Queue"},
                 {kCross, "Open"}};
     }
 
@@ -393,10 +354,11 @@ public:
     }
 
     void update(const Input& in) override {
+        follow_catalog();
         if (in.press(kCircle)) {
             const int running = store::downloads().active();
-            confirm("Quit FPKGi+?",
-                    running ? "Downloads stop now and continue the next time FPKGi+ is opened. Installs the console "
+            confirm("Quit ZPKG?",
+                    running ? "Downloads stop now and continue the next time ZPKG is opened. Installs the console "
                               "has started carry on."
                             : "",
                     "Quit", [] { app().quit(); });
@@ -406,7 +368,11 @@ public:
             open_options_menu(category_, installed_);
             return;
         }
-        if (in.press(kSquare) || in.press(kTouchPad)) {
+        if (in.press(kTouchPad)) {
+            refresh_catalog();
+            return;
+        }
+        if (in.press(kSquare)) {
             open_keyboard("Search by name or title ID", g_search, KeyboardKind::Text, [](const std::string& text) {
                 g_search = lib::trim(text);
             });
@@ -434,18 +400,33 @@ public:
         }
     }
 
+    // Moving the cursor within the rows on screen: the tile it left, the one
+    // it is on, and the panel.
+    bool changed_parts(std::vector<Rect>& parts) override {
+        if (arcade() || order_.empty() || drawn_index_ < 0 || drawn_index_ >= (int)order_.size() ||
+            drawn_top_ != nav_.top_row) return false;
+        if (drawn_index_ == nav_.index) return true;  // nothing moved
+        parts.push_back(tile_area(drawn_index_));
+        parts.push_back(tile_area(nav_.index));
+        parts.push_back({kPanelX, kGridY - 30, 1920 - kMarginX - kPanelX, kRows * kRowPitch + 10});
+        return true;
+    }
+
     void draw(Canvas& c) override {
         const Theme& t = theme();
+        follow_catalog();
         const auto cat = store::catalog();
-        backdrop_.draw(c, order_.empty() ? "" : store::cover_source(current()));
+        drawn_index_ = nav_.index;
+        drawn_top_ = nav_.top_row;
+        focused_url_ = order_.empty() ? "" : current().url;
+        draw_background(c);
         if (!cat->loaded()) {
             draw_loading(c, {0, kContentTop, c.width(), kFooterTop - kContentTop}, "Reading your content lists\xE2\x80\xA6");
             return;
         }
         if (cat->total() == 0) {
             std::string body =
-                "Add content list URLs in Settings > Content sources, or place GAMES.json and other category files in " +
-                lib::join_path(platform::data_root(), "ContentJSONs") + ".";
+                "Start zpkg_server.py on the PC with your packages, then enter the address it shows in Settings > Game server.";
             for (const auto& p : cat->problems()) body += "  " + p + ".";
             draw_message(c, {0, kContentTop, c.width(), kFooterTop - kContentTop}, "No content yet", body);
             return;
@@ -502,6 +483,7 @@ public:
         }
         Rect focus_rect;
         for (int i = first; i < last; ++i) {
+            if (!c.visible(tile_area(i))) continue;
             const Item& it = at(i);
             const int col = (i - first) % kCols, row = (i - first) / kCols;
             const Rect r{kGridX + col * kColPitch, kGridY + row * kRowPitch, kBoxW, box_h};
@@ -528,15 +510,37 @@ private:
     const Item& at(int i) const { return store::catalog()->items(order_[i].first)[order_[i].second]; }
     const Item& current() const { return at(nav_.index); }
 
+    // Everything a tile may draw on: the case enlarged, its glow and its name.
+    Rect tile_area(int i) const {
+        const int at_col = i % kCols, at_row = i / kCols - nav_.top_row;
+        return {kGridX + at_col * kColPitch - 28, kGridY + at_row * kRowPitch - 32, kColPitch + 24, kRowPitch + 26};
+    }
+
     std::string sort_label() const {
         const auto& cfg = store::catalog()->config();
         const char* by = cfg.sort == "size" ? "size" : cfg.sort == "region" ? "region" : cfg.sort == "titleid" ? "title ID" : "name";
         return std::string("Sorted by ") + by + (cfg.ascending ? "" : ", reversed");
     }
 
+    // The lists were read again: order_ points into the old ones.
+    void follow_catalog() {
+        if (built_from_ != store::catalog()) rebuild();
+    }
+
     void rebuild() {
         const auto cat = store::catalog();
-        std::string keep = order_.empty() || nav_.index >= (int)order_.size() ? "" : current().url;
+        const bool same = built_from_ == cat;
+        if (same && nav_.index < (int)order_.size()) focused_url_ = current().url;
+        const std::string keep = focused_url_;
+        built_from_ = cat;
+        if (!same) {
+            // Categories, and so tabs, may have come or gone.
+            const auto cats = visible_categories();
+            const auto mine = std::find(cats.begin(), cats.end(), category_);
+            if (installed_) tab_ = (int)cats.size();
+            else if (mine != cats.end()) tab_ = (int)(mine - cats.begin());
+            else if (!cats.empty()) { category_ = cats[0]; tab_ = 0; }
+        }
         order_.clear();
         if (!cat->loaded()) return;
         const auto& cfg = cat->config();
@@ -657,7 +661,8 @@ private:
     void draw_panel_for(Canvas& c, const Item& it, const StatusInfo& s) {
         const Theme& t = theme();
         const Rect panel{kPanelX, kGridY - 30, 1920 - kMarginX - kPanelX, kRows * kRowPitch + 10};
-        c.fill_rounded(panel, 22, gfx::with_alpha(t.surface, 205));
+        if (!c.visible(panel)) return;
+        c.fill_rounded(panel, 22, gfx::mix(t.bg, t.surface, 205));
         const int bw = 230, bh = box_height(bw);
         const Rect box{panel.x + (panel.w - bw) / 2, panel.y + 34, bw, bh};
         draw_game_box(c, box, store::cover_source(it), it.name, box_style(it));
@@ -718,13 +723,15 @@ private:
                        gfx::ellipsize(Face::Sans, kSmallPx, action, tw - gw - 14), t.muted);
     }
 
+    int drawn_index_ = -1, drawn_top_ = -1;
+    std::shared_ptr<store::Catalog> built_from_;  // what order_ points into
+    std::string focused_url_;                     // kept across a refresh
     int tab_;
     Category category_;
     bool installed_ = false;  // the Installed tab: installed titles of every category
     uint64_t built_revision_ = 0;
     std::vector<std::pair<Category, int>> order_;  // (list, index in it)
     GridNav nav_;
-    Backdrop backdrop_;
     std::string built_search_;
 
 public:
@@ -1019,7 +1026,6 @@ public:
             app().pop();
             return;
         }
-        if (!metadata_started_) { metadata_started_ = true; auto_metadata(); }
         if (in.press(kOptions)) { open_title_options(); return; }
         const auto actions = this->actions();
         if (in.repeat(kUp)) scroll_ = std::max(0, scroll_ - 64);
@@ -1033,7 +1039,7 @@ public:
     void draw(Canvas& c) override {
         const Theme& t = theme();
         const std::string art = store::cover_source(item_);
-        backdrop_.draw(c, art);
+        draw_background(c);
         const auto jobs = store::downloads().snapshot();
         const StatusInfo s = full_status(item_, jobs);
 
@@ -1245,8 +1251,6 @@ private:
     void open_title_options() {
         const Item item = item_;
         std::vector<MenuItem> options;
-        if (item.category != Category::Homebrew)
-            options.push_back({"Find game info", nullptr, [this] { find_metadata(); }, nullptr});
         if (store::app_delete_problem(item).empty()) {
             MenuItem remove{item.category == Category::Games ? "Delete installed game" : "Delete installed app", nullptr, [item] {
                 confirm("Delete " + item.name + "?", "Remove installed title " + item.title_id +
@@ -1319,68 +1323,6 @@ private:
             });
     }
 
-    void accept_metadata(store::MetadataResult& found, bool automatic) {
-        metadata_busy_ = false;
-        if (!found.problem.empty()) {
-            if (!automatic) app().toast(found.problem);
-            return;
-        }
-        if (found.fields["metadata_source"].str().empty()) return;
-        if (!store::save_game_metadata(item_, found.fields)) {
-            if (!automatic) app().toast("Could not save game information.");
-            return;
-        }
-        store::apply_game_metadata(item_, found.fields);
-        scroll_ = 0;
-        store::catalog()->update_game_metadata(item_.title_id, found.fields);
-        if (!automatic) app().toast("Game information saved from the PlayStation Store.");
-    }
-
-    void auto_metadata() {
-        if (!store::needs_game_metadata(item_)) return;
-        // Once per title/name per run, including misses. Reopening a details
-        // page should not repeatedly call the service or show selection menus.
-        const std::string key = item_.title_id + ":" + item_.name;
-        if (!metadata_attempts().insert(key).second) return;
-        automatic_key_ = key;
-        metadata_busy_ = true;
-        const Item item = item_;
-        lib::async<store::MetadataResult>(metadata_token_, [item] { return store::auto_game_metadata(item); },
-            [this, key](store::MetadataResult& found) {
-                automatic_key_.clear();
-                // A miss for now (offline, the store busy): asked again next visit.
-                if (found.retry_later) metadata_attempts().erase(key);
-                accept_metadata(found, true);
-            });
-    }
-
-    void find_metadata() {
-        if (metadata_busy_) return;
-        open_keyboard("Find this game on the PlayStation Store", store::game_metadata_query(item_.name), KeyboardKind::Text,
-            [this](const std::string& query) {
-                if (lib::trim(query).empty()) return;
-                metadata_busy_ = true;
-                const Item item = item_;
-                lib::async<store::MetadataSearch>(metadata_token_, [item, query] { return store::search_game_metadata(item, query); },
-                    [this](store::MetadataSearch& result) {
-                        metadata_busy_ = false;
-                        if (!result.problem.empty()) { app().toast(result.problem); return; }
-                        std::vector<MenuItem> matches;
-                        for (const auto& match : result.matches) {
-                            matches.push_back({match.name + " - " + match.description, nullptr, [this, match] {
-                                metadata_busy_ = true;
-                                const auto item = item_;
-                                lib::async<store::MetadataResult>(metadata_token_, [item, match] {
-                                    return store::fetch_game_metadata(item, match.id);
-                                }, [this](store::MetadataResult& found) {
-                                    accept_metadata(found, false);
-                                });
-                            }, nullptr});
-                        }
-                        open_menu("Choose the matching game", std::move(matches), "Check the name, console and title ID before selecting.");
-                    });
-            });
-    }
     struct Action {
         std::string label;
         std::function<void()> run;
@@ -1451,8 +1393,8 @@ private:
                                    const auto start = [item] { app().toast(store::launch_title(item).message); };
                                    if (store::downloads().active() > 0 && !store::downloads().using_service())
                                        confirm("Launch " + item.name + "?",
-                                               "The console closes FPKGi+ to run it. The queue is saved: the running "
-                                               "download comes back paused, ready to resume, the next time FPKGi+ is opened.",
+                                               "The console closes ZPKG to run it. The queue is saved: the running "
+                                               "download comes back paused, ready to resume, the next time ZPKG is opened.",
                                                "Launch", start);
                                    else start();
                                }});
@@ -1460,7 +1402,7 @@ private:
                 if (item.category == Category::Homebrew)
                     out.push_back({update_busy_ ? "Checking..." : "Check for updates", [this] { check_updates(); }});
             } else {
-                out.push_back({partial ? "Continue download" : "Download", [item] { get_item_direct(item); }});
+                out.push_back({partial ? "Continue" : store::catalog()->config().install_after ? "Download and install" : "Download", [item] { get_item_direct(item); }});
             }
 
         }
@@ -1524,7 +1466,6 @@ private:
 
     Item item_;
     int focus_ = 0;
-    Backdrop backdrop_;
 };
 
 // ---- the Downloads tab ----------------------------------------------------------------
@@ -1542,7 +1483,7 @@ class DownloadsScreen : public Screen {
 public:
     explicit DownloadsScreen(int tab) : tab_(tab) { scan(); }
 
-    int tab() const override { return tab_; }
+    int tab() const override { return (int)tab_names().size() - 2; }
     bool animating() const override { return store::downloads().active() > 0; }
     void resumed() override { sizes_.clear(); scan(); }
 
@@ -1652,7 +1593,7 @@ public:
         if (rows_.empty()) {
             draw_message(c, {0, 240, c.width(), 700}, "Nothing downloaded yet",
                          "Open a title and choose Download. Downloads can be paused, resumed and stopped, and they "
-                         "continue where they stopped. FPKGi's own downloads in this folder appear here too.");
+                         "continue where they stopped. Other downloads in this folder appear here too.");
             return;
         }
         const auto jobs = store::downloads().snapshot();
@@ -1889,6 +1830,33 @@ private:
 
 std::unique_ptr<Screen> make_details_screen(const Item& item) { return std::make_unique<DetailsScreen>(item); }
 
+// Asks the server again and stays where the user is.
+void refresh_catalog() {
+    if (g_loading) return;
+    g_loading = true;
+    app().toast("Looking for new packages\xE2\x80\xA6");
+    auto next = std::make_shared<store::Catalog>();
+    lib::async<bool>(
+        nullptr, [next]() { next->load(); return true; },
+        [next](bool&) {
+            g_loading = false;
+            std::set<std::string> known;
+            const auto old = store::catalog();
+            for (Category c : kTabOrder) for (const Item& it : old->items(c)) known.insert(it.url);
+            int added = 0;
+            std::string name;
+            for (Category c : kTabOrder) for (const Item& it : next->items(c))
+                if (!known.count(it.url)) { ++added; name = it.name; }
+            store::set_catalog(next);
+            forget_file_states();
+            LOG("catalog: refreshed, %zu titles, %d new", next->total(), added);
+            app().toast(next->server_down() ? "The game server does not answer. Showing the last list."
+                        : added == 1 ? "New: " + name
+                        : added ? std::to_string(added) + " new packages" : "Nothing new");
+        },
+        2);
+}
+
 void reload_catalog() {
     if (g_loading) return;
     g_loading = true;
@@ -2086,38 +2054,6 @@ void open_download_location_menu() {
 
 // ---- the Settings tab -----------------------------------------------------------------------
 
-bool g_archive_signing_in = false;
-void open_archive_account() {
-    std::vector<MenuItem> items;
-    if (g_archive_signing_in) { app().toast("Archive.org sign-in is still running."); return; }
-    items.push_back({"Sign in", nullptr, [] {
-        LOG("archive sign-in: opening email input");
-        open_keyboard("Archive.org email", "", KeyboardKind::Text, [](const std::string& email) {
-            if (lib::trim(email).empty()) return;
-            LOG("archive sign-in: opening password input");
-            open_keyboard("Archive.org password", "", KeyboardKind::Password, [email](const std::string& password) {
-                if (password.empty() || g_archive_signing_in) return;
-                g_archive_signing_in = true;
-                LOG("archive sign-in: request queued");
-                app().toast("Signing in to Archive.org...");
-                lib::async<std::string>(nullptr, [email, password] { return lib::archive_sign_in(email, password); },
-                    [](std::string& problem) {
-                        g_archive_signing_in = false;
-                        const std::string message = problem.empty() ? "Signed in to Archive.org. Retry your download from the Downloads tab." : problem;
-                        open_menu(problem.empty() ? "Archive.org signed in" : "Archive.org sign-in failed",
-                                  {{"Close", nullptr, [] {}, nullptr}}, message);
-                    }, 4);
-            });
-        });
-    }, nullptr});
-    if (lib::archive_signed_in()) items.push_back({"Sign out", nullptr, [] {
-        lib::archive_sign_out(); app().toast("Signed out of Archive.org.");
-    }, nullptr});
-    open_menu("Archive.org account", std::move(items),
-        std::string(lib::archive_signed_in() ? "Signed in. " : "Signed out. ") +
-        "Your password is not saved. You stay signed in on this console until you sign out. Sign-in only grants the access your account has.");
-}
-
 void open_content_sources() {
     auto cat = store::catalog();
     std::vector<MenuItem> items;
@@ -2147,7 +2083,7 @@ class SettingsScreen : public Screen {
 public:
     explicit SettingsScreen(int tab) : tab_(tab) { build(); }
 
-    int tab() const override { return tab_; }
+    int tab() const override { return (int)tab_names().size() - 1; }
     std::vector<Hint> hints() const override { return {{kCircle, "Back"}, {kCross, "Select"}}; }
 
     void move(int dir) {
@@ -2269,32 +2205,18 @@ private:
             [cat](int) { cat->config().install_after = !cat->config().install_after; cat->save_config(); }, false});
         rows_.push_back({"Delete PKG after successful install", onoff(cfg.cleanup_after_install), nullptr,
             [cat](int) { cat->config().cleanup_after_install = !cat->config().cleanup_after_install; cat->save_config(); }, false});
-        // What happens around starting a game: the launcher's own checks, and
-        // PlayStation Network updates that would replace or break an fPKG.
-        rows_.push_back({"Pre-flight checks", "", nullptr, nullptr, true});
-        rows_.push_back({"Skip launcher preflight checks", onoff(cfg.skip_game_update_checks), nullptr,
-            [cat](int) { cat->config().skip_game_update_checks = !cat->config().skip_game_update_checks; cat->save_config(); }, false});
-        rows_.push_back({"Block PlayStation Network updates",
-            !cfg.block_sony_updates ? "Off" : store::service_blocker_active() ? "On (background)" : "On (while FPKGi+ is open)",
-            nullptr,
-            [cat](int) {
-                cat->config().block_sony_updates = !cat->config().block_sony_updates;
-                cat->save_config();  // the background service reads it again within a few seconds
-            }, false});
-        rows_.push_back({"About update blocking", "Help", [] {
-            open_menu("PlayStation Network updates", {{"Close", nullptr, [] {}, nullptr}},
-                "An official update from PlayStation Network does not run on a game installed as an fPKG: the game stops "
-                "starting. With Block PlayStation Network updates on, FPKGi+ removes such downloads from the console's queue "
-                "as they appear and tells you. It runs in the background downloader, so it works with FPKGi+ closed and "
-                "while you play; without the background downloader it works only while FPKGi+ is open. Your own installs, "
-                "Package Installer installs, system software updates and games you own on disc or from the Store are left alone.\n\n"
-                "To stop the console downloading them at all, turn off Application Update Files in PS4 Settings > System > "
-                "Automatic Downloads.");
-        }, nullptr, false});
         rows_.push_back({"Content", "", nullptr, nullptr, true});
+        rows_.push_back({"Game server", cat->server(), [cat] {
+            open_keyboard("Address of the PC with your games", cat->server(), KeyboardKind::Url, [cat](const std::string& text) {
+                const std::string address = lib::normalise_server_url(text);
+                if (address.empty()) return;
+                cat->set_server(address);
+                cat->save_config();
+                reload_catalog();
+                app().toast("Reloading\xE2\x80\xA6");
+            });
+        }, nullptr, false});
         rows_.push_back({"Content sources", "", [] { open_content_sources(); }, nullptr, false});
-        rows_.push_back({"Archive.org account", g_archive_signing_in ? "Signing in..." : lib::archive_signed_in() ? "Signed in" : "Signed out",
-                         [] { open_archive_account(); }, nullptr, false});
         rows_.push_back({"Populate via web", onoff(cfg.populate_via_web), nullptr,
                          [cat](int) {
                              cat->config().populate_via_web = !cat->config().populate_via_web;
@@ -2314,28 +2236,6 @@ private:
                          false});
 
         rows_.push_back({"System", "", nullptr, nullptr, true});
-        // The background downloader (store/service.h).
-        rows_.push_back({"Background downloads", onoff(cfg.background_downloads), nullptr,
-            [cat](int) {
-                cat->config().background_downloads = !cat->config().background_downloads;
-                cat->save_config();
-                app().toast(cat->config().background_downloads
-                    ? "Downloads will run in the background from the next time FPKGi+ opens."
-                    : "Downloads will run in FPKGi+ from the next time it opens. Remove the background downloader below to stop it now.");
-            }, false});
-        rows_.push_back({"Background downloader", store::service_status(), [] {
-            open_menu("Background downloader", {
-                {"Restart", nullptr, [] { app().toast(store::service_restart()); }, nullptr},
-                {"Remove", nullptr, [] {
-                    confirm("Remove the background downloader?",
-                        "It is stopped and deleted from the system partition. A download it was running is paused "
-                        "and continues in FPKGi+.",
-                        "Remove", [] { app().toast(store::service_remove()); });
-                }, nullptr},
-            }, "Downloads go on after FPKGi+ is closed and while you play. In rest mode they pause, and continue by "
-               "themselves when the console wakes. It is installed in the console's "
-               "system partition, as Itemzflow installs its daemon.");
-        }, nullptr, false});
         rows_.push_back({"Debug logging", onoff(cfg.debug_log), nullptr,
                          [cat](int) {
                              cat->config().debug_log = !cat->config().debug_log;
@@ -2343,60 +2243,7 @@ private:
                              cat->save_config();
                          },
                          false});
-        rows_.push_back({"Software update", update_value(), [] { update_action(); }, nullptr, false});
-        rows_.push_back({"About FPKGi+", "", [] { open_about(); }, nullptr, false});
-    }
-
-    static std::string update_value() {
-        using S = store::updater::State;
-        switch (store::updater::state()) {
-            case S::Idle: return "Check now";
-            case S::Checking: return "Checking\xE2\x80\xA6";
-            case S::Current: return "Up to date (" + store::updater::current_version() + ")";
-            case S::Available: return store::updater::available_version() + " available";
-            case S::Downloading: {
-                uint64_t done = 0, total = 0;
-                store::updater::progress(done, total);
-                return total ? std::to_string((int)(done * 100 / total)) + "%" : lib::format_bytes(done);
-            }
-            case S::Downloaded: return "Ready to install";
-            case S::Failed: return "Failed: select to try again";
-        }
-        return std::string();
-    }
-
-    // FPKGi+ only downloads and checks its update; the user installs it from
-    // the Package Installer after closing the app (it never installs itself).
-    static void update_action() {
-        using S = store::updater::State;
-        const std::string where = std::string(store::updater::kFile);
-        switch (store::updater::state()) {
-            case S::Available:
-                open_menu("Download FPKGi+ " + store::updater::available_version() + "?",
-                          {{"Download", nullptr, [] { store::updater::download(); }, nullptr},
-                           {"Not now", nullptr, [] {}, nullptr}},
-                          "It is saved to " + where + " and checked. Then close FPKGi+ and install it from "
-                          "Debug Settings > Game > Package Installer. FPKGi+ does not install its own updates.");
-                return;
-            case S::Downloading:
-                open_menu("Stop the download?",
-                          {{"Stop", nullptr, [] { store::updater::cancel(); }, nullptr},
-                           {"Keep downloading", nullptr, [] {}, nullptr}}, "");
-                return;
-            case S::Downloaded:
-                open_menu("Update ready", {{"Close", nullptr, [] {}, nullptr}},
-                          "FPKGi+ " + store::updater::available_version() + " is saved to " + where +
-                          ". Close FPKGi+, then install it from Debug Settings > Game > Package Installer.");
-                return;
-            case S::Checking:
-                return;
-            case S::Failed:
-                app().toast(store::updater::error());
-                store::updater::check();
-                return;
-            default:
-                store::updater::check();
-        }
+        rows_.push_back({"About ZPKG", "", [] { open_about(); }, nullptr, false});
     }
 
     static void open_about();
@@ -2410,18 +2257,14 @@ void SettingsScreen::open_about() {
     std::vector<MenuItem> items;
     items.push_back({"Close", nullptr, [] {}, nullptr});
     const std::string body =
-        "FPKGi+ " LIB_VERSION_STR
-        " - a standalone PS4 catalogue, downloader and package installer. "
-        "No games or PKGs are included. It ships only a list of open-source homebrew from GitHub; "
-        "add your own content sources in Settings for anything else. "
-        "Its settings, content lists, metadata and downloads live in /data/FPKGiPlus. "
-        "Installation uses the console service or GoldHEN's install folder.\n\n"
-        "Supports FPKGi-compatible content lists. "
+        "ZPKG " LIB_VERSION_STR " - browse and install the packages on your own PC. Built by ZeeO. "
+        "Its settings live in /data/ZPKG; downloads go to /data/pkg.\n\n"
+        "Based on FPKGi+ by jw-notes - https://github.com/jw-notes. "
         "Based on Librarian by jw-notes - https://github.com/jw-notes/Librarian. "
         "Service credentials adapted from Itemzflow's libjbc helper by LM, Sleirsgoevy and Specter; "
         "https://github.com/LightningMods/Itemzflow. "
         "Free software under the GNU GPL v3; see the licenses folder in the package.";
-    open_menu("About FPKGi+", std::move(items), body);
+    open_menu("About ZPKG", std::move(items), body);
 }
 
 // ---- the header's tabs: categories, Installed, then Downloads and Settings ----------------

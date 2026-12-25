@@ -33,7 +33,8 @@ public:
 
 private:
     void apply_pending();
-    void draw();
+    void draw(bool moved_only);
+    void draw_all(gfx::Canvas& c);
 
     std::vector<std::unique_ptr<Screen>> stack_;
     std::vector<std::unique_ptr<Screen>> pending_push_;

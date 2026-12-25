@@ -93,6 +93,7 @@ static int corner_coverage(float dx, float dy, float radius) {
 void Canvas::fill_rounded(const Rect& r, int radius, Color c) { fill_rounded_raw(px(r), px(radius), c); }
 
 void Canvas::fill_rounded_raw(const Rect& r, int radius, Color c) {
+    if (r.intersect(clip_).empty()) return;
     radius = g_square ? 0 : std::min(radius, std::min(r.w, r.h) / 2);
     if (radius <= 0) { fill_raw(r, c); return; }
     fill_raw({r.x, r.y + radius, r.w, r.h - 2 * radius}, c);
@@ -118,6 +119,7 @@ void Canvas::fill_rounded_raw(const Rect& r, int radius, Color c) {
 
 void Canvas::stroke_rounded(const Rect& logical, int radius, int t, Color c) {
     const Rect r = px(logical);
+    if (r.intersect(clip_).empty()) return;
     radius = px(radius);
     t = std::max(1, px(t));
     radius = g_square ? 0 : std::min(radius, std::min(r.w, r.h) / 2);
@@ -148,6 +150,7 @@ void Canvas::fill_vgradient(const Rect& logical, Color top, Color bottom) {
 
 void Canvas::fill_circle(int lcx, int lcy, int lradius, Color c) {
     const int cx = px(lcx), cy = px(lcy), radius = px(lradius);
+    if (Rect{cx - radius, cy - radius, 2 * radius + 1, 2 * radius + 1}.intersect(clip_).empty()) return;
     for (int y = -radius; y <= radius; ++y)
         for (int x = -radius; x <= radius; ++x) {
             const int cov = corner_coverage((float)x, (float)y, radius - 0.5f);
@@ -157,6 +160,7 @@ void Canvas::fill_circle(int lcx, int lcy, int lradius, Color c) {
 
 void Canvas::stroke_circle(int lcx, int lcy, int lradius, int lt, Color c) {
     const int cx = px(lcx), cy = px(lcy), radius = px(lradius), t = std::max(1, px(lt));
+    if (Rect{cx - radius, cy - radius, 2 * radius + 1, 2 * radius + 1}.intersect(clip_).empty()) return;
     for (int y = -radius; y <= radius; ++y)
         for (int x = -radius; x <= radius; ++x) {
             const int cov = std::max(0, corner_coverage((float)x, (float)y, radius - 0.5f) -
@@ -175,6 +179,7 @@ void Canvas::line(float x0, float y0, float x1, float y1, float thickness, Color
     // strokes used by icons.
     const int bx0 = (int)floorf(std::min(x0, x1) - thickness), bx1 = (int)ceilf(std::max(x0, x1) + thickness);
     const int by0 = (int)floorf(std::min(y0, y1) - thickness), by1 = (int)ceilf(std::max(y0, y1) + thickness);
+    if (Rect{bx0, by0, bx1 - bx0 + 1, by1 - by0 + 1}.intersect(clip_).empty()) return;
     const float vx = x1 - x0, vy = y1 - y0, len2 = std::max(1e-6f, vx * vx + vy * vy), half = thickness / 2;
     for (int y = by0; y <= by1; ++y)
         for (int x = bx0; x <= bx1; ++x) {

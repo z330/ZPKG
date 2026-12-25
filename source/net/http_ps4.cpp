@@ -108,7 +108,7 @@ bool http_init() {
     sceNetCtlInit();
     OrbisNetCtlInfo info{};
     if (sceNetCtlGetInfo(ORBIS_NET_CTL_INFO_IP_ADDRESS, &info) >= 0) LOG("network: console IP %s", info.ip_address);
-    g_pool = sceNetPoolCreate("FPKGiPlus", 16 * 1024 * 1024, 0);
+    g_pool = sceNetPoolCreate("ZPKG", 16 * 1024 * 1024, 0);
     if (g_pool < 0) { LOG("net pool 0x%08x", g_pool); return false; }
     g_ssl = sceSslInit(8 * 1024 * 1024);
     if (g_ssl < 0) { LOG("ssl init 0x%08x", g_ssl); return false; }
@@ -155,7 +155,7 @@ bool http_init() {
         (unsigned)g_ca_load, (unsigned)geteuid(), sceKernelIsInSandbox(), (long long)time(nullptr));
     // Direct connections: an explicit server address should not inherit the
     // console browser's proxy settings.
-    g_template = sceHttpCreateTemplate(g_ctx, "FPKGi-Plus/1.0", 2, 0);
+    g_template = sceHttpCreateTemplate(g_ctx, "ZPKG/1.0", 2, 0);
     if (g_template < 0) { LOG("http template 0x%08x", g_template); return false; }
     sceHttpSetConnectTimeOut(g_template, 10 * 1000000);
     sceHttpSetResolveTimeOut(g_template, 10 * 1000000);

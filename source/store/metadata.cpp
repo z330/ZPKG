@@ -90,7 +90,7 @@ lib::Json get_json(const std::string& path, std::string& problem, bool* missing 
     }
     bool ok = false;
     const auto root = lib::Json::parse(response.body, &ok);
-    if (!ok || !root.is_object()) problem = "PlayStation Store: an answer FPKGi+ could not read. Try again later.";
+    if (!ok || !root.is_object()) problem = "PlayStation Store: an answer ZPKG could not read. Try again later.";
     return root;
 }
 

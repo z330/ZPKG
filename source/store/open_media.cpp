@@ -17,7 +17,7 @@
 namespace store {
 namespace {
 
-constexpr const char* kUserAgent = "FPKGiPlus (https://github.com/jw-notes/FPKGiPLUS-PS4)";
+constexpr const char* kUserAgent = "ZPKG/1.0";
 constexpr int64_t kIndexMaxAge = 30 * 24 * 3600;  // a libretro index is fetched again after 30 days
 
 lib::Json get_json(const std::string& url) {

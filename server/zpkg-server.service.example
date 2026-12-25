@@ -1,0 +1,17 @@
+# Starts the server at boot. Replace YOUR_USER and both paths, save as
+# /etc/systemd/system/zpkg-server.service, then:
+#   sudo systemctl enable --now zpkg-server
+[Unit]
+Description=ZPKG server
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/path/to/games
+
+[Service]
+User=YOUR_USER
+ExecStart=/usr/bin/python3 /path/to/zpkg_server.py serve -d /path/to/games
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

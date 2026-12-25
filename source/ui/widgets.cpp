@@ -24,7 +24,7 @@ using gfx::Face;
 using gfx::Rect;
 using namespace platform;
 
-void draw_background(Canvas& c) {
+static void compose_background(Canvas& c) {
     const Theme& t = theme();
     c.fill_vgradient({0, 0, c.width(), c.height()}, t.bg_top, t.bg);
     if (arcade()) {
@@ -33,6 +33,28 @@ void draw_background(Canvas& c) {
         for (int x = 0; x < c.width(); x += 64) c.fill({x, 0, 2, c.height()}, line);
         for (int y = 0; y < c.height(); y += 64) c.fill({0, y, c.width(), 2}, line);
     }
+}
+
+// Millions of pixels: composed once per theme, then each frame is one copy.
+void draw_background(Canvas& c) {
+    static gfx::Image frame;
+    static int made_for = -1;
+    if (made_for != (int)arcade() || frame.w != c.pixel_width()) {
+        made_for = (int)arcade();
+        frame.w = c.pixel_width();
+        frame.h = c.pixel_height();
+        frame.px.assign((size_t)frame.w * frame.h, 0xFF000000u);
+        frame.opaque = true;
+        frame.density = c.scale();
+        Canvas on(frame.px.data(), frame.w, frame.h, c.width(), c.height());
+        compose_background(on);
+        // Soft bands behind the header and the footer.
+        const Color bg = theme().bg;
+        on.fill_vgradient({0, 0, c.width(), kHeaderH + 10}, gfx::with_alpha(bg, 235), gfx::with_alpha(bg, 0));
+        on.fill_vgradient({0, kFooterTop - 30, c.width(), c.height() - kFooterTop + 30}, gfx::with_alpha(bg, 0),
+                          gfx::with_alpha(bg, 235));
+    }
+    c.draw_image(frame, 0, 0);
 }
 
 std::string clock_text() {
@@ -68,11 +90,10 @@ static void draw_download_icon(Canvas& c, int x, int cy, int size, Color col) {
 
 void draw_header(Canvas& c, int active) {
     const Theme& t = theme();
-    // A soft band behind the header, so artwork backdrops never fight the tabs.
-    c.fill_vgradient({0, 0, c.width(), kHeaderH + 10}, gfx::with_alpha(t.bg, 235), gfx::with_alpha(t.bg, 0));
+    if (!c.visible({0, 0, c.width(), kHeaderH + 10})) return;
     draw_logo(c, kMarginX, 44, 50);
-    const int name_w = gfx::draw_text(c, Face::SansBold, 40, kMarginX + 66, 42, "FPKGi", t.text);
-    gfx::draw_text(c, Face::SansBold, 40, kMarginX + 66 + name_w + 2, 42, "+", t.accent);
+    const int name_w = gfx::draw_text(c, Face::SansBold, 40, kMarginX + 66, 42, "Z", t.accent);
+    gfx::draw_text(c, Face::SansBold, 40, kMarginX + 66 + name_w, 42, "PKG", t.text);
 
     const std::vector<std::string> tabs = tab_names();
     int px = 25, pad = 18;
@@ -192,8 +213,7 @@ static int glyph_width(uint32_t button, int size) {
 
 void draw_footer(Canvas& c, const std::vector<Hint>& hints) {
     const Theme& t = theme();
-    c.fill_vgradient({0, kFooterTop - 30, c.width(), c.height() - kFooterTop + 30}, gfx::with_alpha(t.bg, 0),
-                     gfx::with_alpha(t.bg, 235));
+    if (!c.visible({0, kFooterTop, c.width(), c.height() - kFooterTop})) return;
     const int px = 25, size = 38, cy = kFooterTop + 40;
     int x = c.width() - kMarginX;
     // Right-aligned, in the order given (the first hint is rightmost).

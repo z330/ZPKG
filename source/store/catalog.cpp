@@ -299,13 +299,34 @@ bool parse_content(const std::string& text, Category c, std::vector<Item>& out, 
     return true;
 }
 
+// The PC running server/zpkg_server.py: normally empty, and entered in
+// Settings > Game server. local.mk can set it for a personal build.
+#ifndef DEFAULT_SERVER
+#define DEFAULT_SERVER ""
+#endif
+static const char* const kDefaultServer = DEFAULT_SERVER;
+
+void Catalog::set_server(const std::string& address) {
+    for (int i = 0; i < (int)Category::Count; ++i)
+        config_.content_urls[i] = (Category)i == Category::PS5 ? "" : address + "/" + category_file((Category)i);
+    config_.populate_via_web = true;
+}
+
+std::string Catalog::server() const {
+    const std::string& url = config_.content_urls[(int)Category::Games];
+    const std::string tail = std::string("/") + category_file(Category::Games);
+    return lib::ends_with(url, tail) ? url.substr(0, url.size() - tail.size()) : url;
+}
+
 void Catalog::load_config() {
     config_.download_path = console_download_path();
     config_.download_to_usb = false;
     const std::string path = lib::join_path(platform::data_root(), "config.json");
     std::string text;
     if (!lib::read_file(path, text)) {
-        LOG("catalog: no config.json; using standalone defaults");
+        LOG("catalog: no config.json; using defaults");
+        if (*kDefaultServer) set_server(kDefaultServer);
+        config_.install_after = config_.cleanup_after_install = true;
         config_json_ = lib::Json::object();
         return;
     }
@@ -359,7 +380,7 @@ void Catalog::load_config() {
                 for (const auto& [name, value] : headers.members())
                     if (!name.empty() && !value.str().empty()) config_.http_headers.push_back({host, name, value.str()});
     // FPKGi+'s own settings, under a key FPKGi leaves alone.
-    const lib::Json& plus = config_json_["FPKGIPLUS"];
+    const lib::Json& plus = config_json_["ZPKG"];
     config_.skip_game_update_checks = plus["skipGameUpdateChecks"].boolean(true);
     config_.block_sony_updates = plus["blockSonyUpdates"].boolean(true);
     config_.background_downloads = plus["backgroundDownloads"].boolean(true);
@@ -412,7 +433,7 @@ void Catalog::save_config() {
     for (auto& [host, headers] : by_host) host_headers.set(host, headers);
     prefs.set("HTTP_HEADERS_BY_HOST", host_headers);
     root.set("PREFERENCES", prefs);
-    lib::Json plus = root["FPKGIPLUS"].is_object() ? root["FPKGIPLUS"] : lib::Json::object();
+    lib::Json plus = root["ZPKG"].is_object() ? root["ZPKG"] : lib::Json::object();
     plus.erase("installPath");  // an older build's setting
     plus.set("debugLog", config_.debug_log);
     plus.set("connections", config_.connections);
@@ -421,7 +442,7 @@ void Catalog::save_config() {
     plus.set("skipGameUpdateChecks", config_.skip_game_update_checks);
     plus.set("blockSonyUpdates", config_.block_sony_updates);
     plus.set("backgroundDownloads", config_.background_downloads);
-    root.set("FPKGIPLUS", plus);
+    root.set("ZPKG", plus);
     config_json_ = root;
     const std::string path = lib::join_path(platform::data_root(), "config.json");
     if (!lib::write_file_atomic(path, root.dump(true))) LOG("catalog: could not save %s", path.c_str());
@@ -441,9 +462,15 @@ void Catalog::load_category(Category c) {
         lib::HttpRequest request;
         request.url = url;
         request.max_bytes = 64ull * 1024 * 1024;
-        request.timeout_seconds = 20;
+        request.timeout_seconds = 5;
         request.headers = request_headers(config_, url);
-        const lib::HttpResponse response = lib::http_request(request);
+        // A PC that is off is asked once, not once per list.
+        lib::Url parsed;
+        const std::string origin = lib::parse_url(url, parsed) ? parsed.origin() : url;
+        lib::HttpResponse response;
+        if (origin == dead_origin_) response.error = "The game server does not answer.";
+        else response = lib::http_request(request);
+        if (response.status < 0) dead_origin_ = origin;
         if (response.ok()) {
             text = response.body;
             from_web = true;
@@ -453,14 +480,7 @@ void Catalog::load_category(Category c) {
             lib::read_file(web_copy, text);  // the last copy, if there is one
         }
     }
-    if (text.empty() && !lib::read_file(file, text)) {
-        // Homebrew falls back to the open-source list that ships with the app;
-        // any other category without a file is empty.
-        if (c != Category::Homebrew ||
-            !lib::read_file(lib::join_path(platform::assets_root(), "homebrew-list.json"), text))
-            return;
-        LOG("catalog: using the built-in homebrew list");
-    }
+    if (text.empty() && !lib::read_file(file, text)) return;  // an empty tab
     std::vector<Item>& out = items_[(int)c];
     if (!parse_content(text, c, out, problem)) {
         problems_.push_back(std::string(from_web ? url : category_file(c)) + ": " + problem);
@@ -473,7 +493,7 @@ void Catalog::load_category(Category c) {
 void Catalog::resolve_latest_releases() {
     // The last answers, so a version still shows when the API is unreachable or
     // rate-limited (unauthenticated GitHub allows 60 requests an hour).
-    const std::string cache_path = lib::join_path(platform::data_root(), "FPKGIPLUS-releases.json");
+    const std::string cache_path = lib::join_path(platform::data_root(), "ZPKG-releases.json");
     std::string cache_text;
     lib::read_file(cache_path, cache_text);
     bool ok = false;
@@ -598,24 +618,6 @@ void Catalog::load() {
                     LOG("downloads: moved %s to %s", e.name.c_str(), console_download_path().c_str());
             }
         }
-    }
-#endif
-#ifndef LIB_HOST
-    // One-time content-only migration. Never modify or depend on the old app's config.
-    const std::string marker = lib::join_path(platform::data_root(), "content-imported");
-    if (!lib::file_exists(marker)) {
-        const std::string dest = lib::join_path(platform::data_root(), "ContentJSONs");
-        lib::make_dirs(dest);
-        for (int i = 0; i < (int)Category::Count; ++i) {
-            const std::string target = lib::join_path(dest, category_file((Category)i));
-            if (lib::file_exists(target)) continue;
-            for (const char* old_root : {"/data/FPKGi/ContentJSONs", "/user/data/FPKGi/ContentJSONs"}) {
-                std::string body;
-                if (lib::read_file(lib::join_path(old_root, category_file((Category)i)), body) &&
-                    lib::write_file_atomic(target, body)) break;
-            }
-        }
-        lib::write_file_atomic(marker, "Content lists copied once; FPKGi is not required.\n");
     }
 #endif
     for (int i = 0; i < (int)Category::Count; ++i) load_category((Category)i);

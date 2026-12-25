@@ -115,6 +115,11 @@ public:
 
     Config& config() { return config_; }
     void save_config();
+    // Points every list at one server (server/zpkg_server.py).
+    void set_server(const std::string& address);
+    std::string server() const;
+    // The last load() could not reach the server and used the saved lists.
+    bool server_down() const { return !dead_origin_.empty(); }
     // Reads config.json only (the background downloader needs the settings,
     // not the lists).
     void load_settings() { load_config(); }
@@ -126,6 +131,7 @@ private:
     void load_category(Category c);
 
     bool loaded_ = false;
+    std::string dead_origin_;
     Config config_;
     lib::Json config_json_;
     std::vector<Item> items_[(int)Category::Count];

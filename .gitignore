@@ -19,11 +19,12 @@ dist/
 __pycache__/
 *.pyc
 
+# Settings for one machine
+local.mk
+/lists/
+
 # Toolchain (installed per machine; see README) and download caches
 tools/toolchain/
-# The patched PkgTool: built by tools/pkgtool/setup.ps1
-tools/pkgtool/src/
-tools/pkgtool/bin/
 third_party/_downloads/
 
 # Tests and their test-only tools (tests/tools/): kept in the development
@@ -43,7 +44,7 @@ config.json
 download-queue.json*
 archive-session.json
 wikidata-metadata.json
-FPKGIPLUS-releases.json
+ZPKG-releases.json
 content-imported
 
 # Editors, AI tools and operating systems

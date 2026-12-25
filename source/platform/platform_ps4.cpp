@@ -111,11 +111,11 @@ bool init() {
 
     // Settings and the library are per console user.
     char root[128];
-    snprintf(root, sizeof root, "/data/FPKGiPlus");
+    snprintf(root, sizeof root, "/data/ZPKG");
     g_data_root = root;
     lib::make_dirs(g_data_root);
-    lib::log_open(g_data_root + "/fpkgi-plus.log");
-    LOG("FPKGi+ starting, user %08x", g_user);
+    lib::log_open(g_data_root + "/zpkg.log");
+    LOG("ZPKG starting, user %08x", g_user);
 
     scePadInit();
     g_pad = scePadOpen(g_user, 0, 0, nullptr);
@@ -135,10 +135,10 @@ bool init_service() {
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SYSTEM_SERVICE);
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_USER_SERVICE);
     sceUserServiceInitialize(nullptr);
-    g_data_root = "/data/FPKGiPlus";
+    g_data_root = "/data/ZPKG";
     lib::make_dirs(g_data_root);
     lib::log_open(g_data_root + "/service.log");
-    LOG("FPKGi+ background downloader starting");
+    LOG("ZPKG background downloader starting");
     return true;
 }
 
@@ -199,7 +199,7 @@ bool video_start(int preferred) {
     if (!ok) return false;
     gfx::set_render_scale((float)h / kHeight);
     LOG("video: drawing at %dx%d (%s)", g_frame_w, g_frame_h, preferred ? "chosen in Settings" : "the TV's");
-    if (sceKernelCreateEqueue(&g_flip_queue, "FPKGi+ flip") < 0) return false;
+    if (sceKernelCreateEqueue(&g_flip_queue, "ZPKG flip") < 0) return false;
     g_queue = true;
     if (sceVideoOutAddFlipEvent(g_flip_queue, g_video, nullptr) < 0) return false;
     sceVideoOutSetFlipRate(g_video, 0);
@@ -391,7 +391,7 @@ void sleep_ms(int ms) { usleep(ms * 1000); }
 void request_redraw() { g_redraw = true; }
 bool take_redraw() { return g_redraw.exchange(false); }
 
-std::string data_root() { return g_data_root.empty() ? "/data/FPKGiPlus" : g_data_root; }
+std::string data_root() { return g_data_root.empty() ? "/data/ZPKG" : g_data_root; }
 
 std::string system_language() {
     // ORBIS_SYSTEM_SERVICE_PARAM_ID_LANG (1): 0 Japanese, 1 English (US),
@@ -503,7 +503,7 @@ std::string assets_root() {
     static std::string root;
     if (root.empty() || !lib::dir_exists(root)) {
         root = "/app0/assets";
-        if (!lib::dir_exists(root)) root = "/mnt/sandbox/pfsmnt/FPKP00001-app0/assets";
+        if (!lib::dir_exists(root)) root = "/mnt/sandbox/pfsmnt/ZPKG00001-app0/assets";
     }
     return root;
 }

@@ -16,18 +16,13 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-# The toolchain: $TOOLCHAIN (set by tools/build.sh), this project's
-# tools/toolchain, or the one shared with Librarian next to this folder.
-_LOCAL = ROOT / "tools/toolchain"
-_TC = Path(os.environ["TOOLCHAIN"]) if os.environ.get("TOOLCHAIN") else (
-    _LOCAL if _LOCAL.exists() else ROOT.parent / "Librarian/tools/toolchain")
-SDK = _TC / "OpenOrbis/PS4Toolchain"
+SDK = Path(os.environ["OO_PS4_TOOLCHAIN"])  # set by tools/build.sh
 PKG = ROOT / "build/pkg"
 TOOL = SDK / "bin/linux/PkgTool.Core"
 
-CONTENT_ID = "IV0000-FPKP00001_00-FPKGIPLUS0000000"
-TITLE_ID = "FPKP00001"
-TITLE = "FPKGi+"
+CONTENT_ID = "IV0000-ZPKG00001_00-ZPKG000000000000"
+TITLE_ID = "ZPKG00001"
+TITLE = "ZPKG"
 
 
 def run(*args):
@@ -51,12 +46,8 @@ def copy_files() -> None:
     (PKG / "sce_sys/about").mkdir(parents=True, exist_ok=True)
     (PKG / "sce_module").mkdir(parents=True, exist_ok=True)
     shutil.copyfile(ROOT / "build/ps4/fpkgi-jbc.prx", PKG / "sce_module/fpkgi-jbc.prx")
-    # The background downloader (source/service), installed by the app.
-    (PKG / "service").mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(ROOT / "build/ps4/service.self", PKG / "service/service.self")
     (PKG / "assets/fonts").mkdir(parents=True, exist_ok=True)
     shutil.copyfile(ROOT / "assets/homebrew-metadata.json", PKG / "assets/homebrew-metadata.json")
-    shutil.copyfile(ROOT / "assets/homebrew-list.json", PKG / "assets/homebrew-list.json")
     shutil.copyfile(ROOT / "assets/cacert.pem", PKG / "assets/cacert.pem")
     shutil.copyfile(ROOT / "assets/godaddy-secure-g2.pem", PKG / "assets/godaddy-secure-g2.pem")
     shutil.copyfile(ROOT / "assets/letsencrypt-gen-y.pem", PKG / "assets/letsencrypt-gen-y.pem")
@@ -78,7 +69,6 @@ def copy_files() -> None:
     shutil.copyfile(ROOT / "assets/godaddy-secure-g2-SOURCE.txt", PKG / "licenses/godaddy-secure-g2-SOURCE.txt")
     shutil.copyfile(ROOT / "assets/letsencrypt-gen-y-SOURCE.txt", PKG / "licenses/letsencrypt-gen-y-SOURCE.txt")
     shutil.copyfile(ROOT / "assets/digicert-playstation-SOURCE.txt", PKG / "licenses/digicert-playstation-SOURCE.txt")
-    shutil.copyfile(ROOT / "assets/media-libraries.txt", PKG / "licenses/media-libraries.txt")
     for pattern in ("*/LICENSE*", "*/COPYING"):
         for text in (ROOT / "third_party").glob(pattern):
             shutil.copyfile(text, PKG / "licenses" / (text.parent.name + "-" + text.name + ".txt"))

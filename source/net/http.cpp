@@ -61,7 +61,7 @@ HttpResponse perform(const HttpRequest& request, const BodySink& sink, uint64_t*
         auto headers = request.headers;
         bool has_agent = false;
         for (const auto& header : headers) if (iequals(header.first, "User-Agent")) has_agent = true;
-        if (!has_agent) headers.emplace_back("User-Agent", "FPKGi-Plus/1.2 (https://github.com/jw-notes)");
+        if (!has_agent) headers.emplace_back("User-Agent", "ZPKG/1.0");
         headers.emplace_back("Accept-Encoding", "identity");
         // Compute for each redirect hop, never forward a session to another host.
         const std::string archive_cookie = request.verify_certificate ? archive_cookie_for(url) : "";

@@ -52,7 +52,7 @@ std::string g_cleared_file;
 // last written, so that only a change is written.
 std::string g_queue_file, g_queue_saved;
 
-const char kInterrupted[] = "Interrupted when FPKGi+ closed. Resume to continue from where it stopped.";
+const char kInterrupted[] = "Interrupted when ZPKG closed. Resume to continue from where it stopped.";
 constexpr size_t kMaxSavedJobs = 512;
 constexpr size_t kMaxSavedText = 8192;
 
